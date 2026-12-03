@@ -11,11 +11,12 @@ sys.path.insert(0, str(SHARED))
 import policy_bot
 
 CHECKPOINT = HERE / "policy.pt"
+ALTERNATE = HERE / "alternate.pt"
 
 
 def load_policy():
-    return policy_bot.load_policy(CHECKPOINT)
+    return policy_bot.load_policies(CHECKPOINT, ALTERNATE if ALTERNATE.is_file() else None)[0]
 
 
 if __name__ == "__main__":
-    policy_bot.main(CHECKPOINT)
+    policy_bot.main(CHECKPOINT, ALTERNATE if ALTERNATE.is_file() else None)

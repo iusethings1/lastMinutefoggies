@@ -113,11 +113,9 @@ class Policy(nn.Module):
         return self.policy(features), self.value(features).tanh(), features
 
     def make_loader(self, paths, *, batch_size, sequence_batch_size, shuffle=False, seed=0):
-        from training.datasets import ReplayDataset
+        from training.datasets import ReplayDataset, BoostedReplayDataset, BoostedOutcomeDataset
         if self.boosted:
-            from training.boosted_dataset import BoostedReplayDataset
             if self.outcome_supervision:
-                from training.outcomes import BoostedOutcomeDataset
                 return _make_loader(BoostedOutcomeDataset(paths), batch_size, None, shuffle, seed)
             return _make_loader(BoostedReplayDataset(paths), batch_size, None, shuffle, seed)
         return _make_loader(ReplayDataset(paths, self.history_frames), batch_size, None, shuffle, seed)

@@ -1,0 +1,22 @@
+[
+  [
+    "Full latest2200",
+    "out/rl/cnn-c64-h256-8ebd1cf653/policy.pt",
+    false
+  ],
+  [
+    "Full best1170",
+    "out/rl/cnn-c64-h256-8ebd1cf653/policy.pt",
+    true
+  ],
+  [
+    "Residual latest2200",
+    "out/rl/residual-c32-h128-518d814dce/policy.pt",
+    false
+  ],
+  [
+    "Residual best1200",
+    "out/rl/residual-c32-h128-518d814dce/policy.pt",
+    true
+  ]
+]

@@ -6,11 +6,16 @@ import shutil
 SHARED = Path(__file__).resolve().parent
 
 
-def bundle_bot(source, destination, checkpoint=None):
+def bundle_bot(source, destination, checkpoint=None, *, alternate_checkpoint=None):
     source, destination = Path(source), Path(destination)
     checkpoint = Path(checkpoint) if checkpoint is not None else source / "policy.pt"
     if not checkpoint.is_file():
         raise FileNotFoundError(f"No trained weights at {checkpoint}")
+    alternate = source / "alternate.pt"
+    if alternate_checkpoint is not None:
+        alternate = Path(alternate_checkpoint)
+        if not alternate.is_file():
+            raise FileNotFoundError(f"No trained weights at {alternate}")
     if source.resolve() in (destination.resolve(), *destination.resolve().parents):
         raise ValueError("Bundle destination must be outside the source bot directory")
     shutil.copytree(source, destination, ignore=shutil.ignore_patterns(
@@ -21,6 +26,8 @@ def bundle_bot(source, destination, checkpoint=None):
     shutil.copyfile(SHARED.parent.parent / "referee.py",
                     destination / "shared/referee.py")
     shutil.copyfile(checkpoint, destination / "policy.pt")
+    if alternate.is_file():
+        shutil.copyfile(alternate, destination / "alternate.pt")
     return destination
 
 

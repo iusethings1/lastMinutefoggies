@@ -1,6 +1,6 @@
 # Recurrent neural bot
 
-Experimental findings live in [EXPERIMENT_HISTORY.md](../../EXPERIMENT_HISTORY.md); this file documents the bot interface and usage.
+Experimental findings live in [EXPERIMENT_HISTORY.md](../../docs/EXPERIMENT_HISTORY.md); this file documents the bot interface and usage.
 
 This bot owns its `policy.pt` and uses the model definitions, observation tracker,
 and arena protocol implementation in `starters/shared/`.
@@ -20,7 +20,7 @@ updates once per observation and resets each game.
 Train with `python training/train.py --model-type recurrent --no-batch-norm --schedule none --grad-clip-norm 1`.
 The run saves its own best and final checkpoints under `out/`; it does not
 replace this bot's weights. Use `--output` with a fresh checkpoint path for an
-additional export. See `training/CLUSTER.md` for GPU cluster instructions.
+additional export. See `docs/CLUSTER.md` for GPU cluster instructions.
 To evaluate against the other CNN bot, run:
 
 ```sh

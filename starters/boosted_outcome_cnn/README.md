@@ -14,7 +14,7 @@ through the encoder. Only recognized fow-v1 gameplay outcomes supervise value;
 protocol failures/missing metadata are masked for value,while their existing
 valid move examples remain,keeping the old move-training split/count unchanged.
 
-The cluster script `training/boosted_outcome_cnn.sbatch` uses50epochs and the
+The cluster script `jobs/boosted_outcome_cnn.sbatch` uses50epochs and the
 original boosted run's exact split/recipe. Select best by legal move accuracy,
 not by a newly chosen outcome metric. Metrics include separate move CE,joint
 loss,outcome MSE/RMSE/MAE/EV,win/loss accuracy excluding draws,and validation
@@ -25,4 +25,4 @@ Metadata `model_config.outcome_supervision=true` gives this variant its own
 canonical PPO identity; old IDs remain unchanged. `value_pretrained=true` prevents
 PPO from zeroing the trained historical head. Standard game protocol and bundle
 export work unchanged. No trained weights are installed in this starter until
-explicitly copied/exported. See training/CLUSTER.md for commands.
+explicitly copied/exported. See docs/CLUSTER.md for commands.

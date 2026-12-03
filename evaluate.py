@@ -56,11 +56,15 @@ def snapshot_bot(source, destination):
     else:
         shutil.copytree(source, destination, ignore=shutil.ignore_patterns("__pycache__"))
     frozen = destination / "policy.pt"
-    return {
+    identity = {
         "directory": str(source),
         "name": source.name,
         "sha256": hashlib.sha256(frozen.read_bytes()).hexdigest() if frozen.is_file() else None,
     }
+    alternate = destination / "alternate.pt"
+    if alternate.is_file():
+        identity["alternate_sha256"] = hashlib.sha256(alternate.read_bytes()).hexdigest()
+    return identity
 
 
 def main(argv=None):
@@ -84,6 +88,8 @@ def main(argv=None):
         output.mkdir(parents=True)
         for name, bot in zip(names, bots):
             print(f"{name}: {bot['directory']}\nCheckpoint SHA256: {bot['sha256'] or 'no policy.pt'}", flush=True)
+            if 'alternate_sha256' in bot:
+                print(f"Alternate checkpoint SHA256: {bot['alternate_sha256']}", flush=True)
         print(f"Playing {args.games} games ({args.games // 2} per color), "
               f"{args.base_time:g}+{args.increment:g}. Replays: {output}", flush=True)
         print(f"Results below are from {names[0]}'s perspective.", flush=True)

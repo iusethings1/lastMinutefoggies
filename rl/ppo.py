@@ -21,15 +21,20 @@ class PPOConfig:
     max_grad_norm: float = .5
     target_kl: float = .02
     temperature: float = .9
+    optimizer: str = 'adam'
+    weight_decay: float = 0.
 
 
 def optimizer_for(model, config):
     # The new critic can learn faster without applying that LR to the actor.
-    return torch.optim.Adam([
+    if config.optimizer not in ('adam', 'adamw'):
+        raise ValueError('Optimizer must be adam or adamw')
+    optimizer = torch.optim.AdamW if config.optimizer == 'adamw' else torch.optim.Adam
+    return optimizer([
         {'params': [p for name,p in model.named_parameters() if not name.startswith('value.')],
          'lr': config.learning_rate},
         {'params': list(model.value.parameters()), 'lr': config.value_learning_rate},
-    ], eps=1e-5)
+    ], eps=1e-5, weight_decay=config.weight_decay)
 
 
 def evaluate_actions(model, tokens, masks, actions, temperature):

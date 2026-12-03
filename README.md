@@ -1,6 +1,6 @@
 # Fog of War Chess starter kit
 
-Experimental findings, chronological results, and evidence are maintained only in [EXPERIMENT_HISTORY.md](EXPERIMENT_HISTORY.md). Saved artifacts live under `out/experiments/` with descriptive names. This README documents usage.
+Experimental findings, chronological results, and evidence are maintained only in [EXPERIMENT_HISTORY.md](docs/EXPERIMENT_HISTORY.md). Saved artifacts live under `out/experiments/` with descriptive names. This README documents usage.
 
 ## Download public replays
 
@@ -271,7 +271,17 @@ OOM message alone is not enough.
 Validation games do not count toward Elo. Timeouts and OOM in rated games are
 losses.
 
+## Experiment protocols
+
+Audit, collection, confirmation, evaluation, training, fitting, reporting and run commands are organized in
+[experiments/README.md](experiments/README.md). Run
+`.venv/bin/python -m experiments list` to inspect the named recipes.
+
 ## Reinforcement learning
+
+Reusable experiment analysis and historical report commands are documented in
+[analysis/README.md](analysis/README.md). Run `.venv/bin/python -m analysis --help`
+for PPO summaries, supervised comparisons, replay diagnostics and corpus audits.
 
 PPO infrastructure and operating commands are in [rl/README.md](rl/README.md).
 It reuses the provided referee match loop, supports frozen checkpoints,
@@ -281,7 +291,7 @@ persistent `out/rl/<variant>/policy.pt` containing latest training state and bes
 policy weights; subsequent launches continue it. Supervised checkpoints remain
 separate. `rl/train_pair.py` lets two feedforward variants play the same games
 and both update through their own PPO optimizer. PPO findings remain in
-[EXPERIMENT_HISTORY.md](EXPERIMENT_HISTORY.md).
+[EXPERIMENT_HISTORY.md](docs/EXPERIMENT_HISTORY.md).
 
 ## Neural policy: train, evaluate, and submit
 
@@ -306,8 +316,10 @@ by default (`--probe-max-positions 0` evaluates all validation moves).
 Use `--model-type recurrent --no-batch-norm --schedule none --grad-clip-norm 1`
 for the CNN → GRU model with its original clipping threshold. Both architectures
 use shared models, observation encoding, metrics, and checkpoint loading.
-See [training/CLUSTER.md](training/CLUSTER.md) for ORCD setup, the included
+See [docs/CLUSTER.md](docs/CLUSTER.md) for ORCD setup, the included
 six-hour Slurm job, monitoring, resume, and result download commands.
+All Slurm launchers live in [`jobs/`](jobs/README.md); the operating guides are
+indexed in [`docs/`](docs/README.md).
 
 The recurrent model keeps a 256-dimensional memory. Its separate dataset in
 `training/datasets.py` builds an ordered trajectory for each player in
@@ -333,183 +345,25 @@ Activation settings and BatchNorm architecture are stored in checkpoints and
 honored by inference. Historical checkpoints without those fields retain their
 original architecture and ReLU activation.
 
-For the long-update stability ablations (baseline, no decay on normalization/bias,
-fixed BatchNorm affine parameters, and BatchNorm after the dense layer):
+Dataset implementations live together in `training/datasets.py`: ordinary
+replay positions, recurrent player trajectories, compact boosted histories, and
+boosted histories with masked outcome targets. Cached histories retain their
+disk-backed storage and construct expanded inputs per sample.
 
-```sh
-.venv/bin/python training/stability_experiment.py
-```
+Metrics, policy probes, gradient/update measurements and plots live in
+`training/diagnostics.py`. Training applies one AdamW weight-decay value to all
+parameters receiving updates; use `--weight-decay 0` to disable decay.
 
-This runs four processes with one Torch thread each. All cases use the same
-2,560 training games, 64 validation games, seed 7980, shuffled full batches of 128,
-and a 16-channel / 64-feature CNN. AdamW settings and global clipping at 5 match
-the cluster run. The LR follows the **first 80,000 updates of the cluster's
-334,440-update schedule**, with 5,820 warmup updates. Checkpoints are saved at
-5k, 20k, 40k, and 80k. The LR is intentionally not forced to its minimum when
-the stress test stops. `--parallel`, `--threads`, `--checkpoints`, and network/data
-size arguments allow adjusting the workload.
-
-This repeats a smaller dataset much more often than the full-data run; treat
-validation loss as an ablation comparison, not a full-scale performance forecast.
-A baseline that does not reproduce the instability cannot establish its fix.
-Activation diagnostics use a fixed random sample of 512 held-out observations.
-Checkpoints record weight-decay groups, BN scales, feature concentration, actual
-updates, and batch-stream hashes. Final legal-action metrics cover the entire
-held-out split. Results and comparison plots are saved under
-`out/experiments/<descriptive-run-name>/`; production defaults stay unchanged.
-
-For the matched dropout comparison (baseline, dense dropout 0.1 and 0.2, and
-dense BatchNorm plus dropout 0.1), use the same recipe and optionally reuse the
-exact cached split from a previous round:
-
-```sh
-.venv/bin/python training/stability_experiment.py --suite dropout \
-  --reuse-data out/experiments/normalization-weight-decay-ablations-2560games-80k \
-  --out-dir out/experiments
-```
-
-Dropout follows the hidden dense ReLU, is disabled for validation/inference, and
-its probability is saved in `model_config`. Model defaults retain zero dropout.
-
-For the architecture comparison (dropout-0.1 reference, three residual blocks,
-and a 1x1 convolution reducing trunk channels to one quarter before flattening):
-
-```sh
-.venv/bin/python training/stability_experiment.py --suite architecture \
-  --reuse-data out/experiments/dropout-dense-bn-ablations-2560games-80k \
-  --reference-run out/experiments/dropout-dense-bn-ablations-2560games-80k \
-  --parallel 2 --out-dir out/experiments
-```
-
-The reference case is copied from the completed matching run; only the two new
-architectures train. The residual variant uses a stem and three post-activation
-blocks (seven 3x3 convolutions total). It retains the dense head and dropout 0.1.
-The reduced-head variant retains the two-convolution trunk and adds a 1x1
-convolution plus ReLU before flattening; it keeps the hidden width and dropout.
-New architecture fields are saved in checkpoints. Existing model defaults and
-historical checkpoints retain their original topology. Data hashes and complete
-learning-rate traces must match before the comparison is marked complete.
-
-For the residual LR-decay follow-up on the exact same cached dataset:
-
-```sh
-.venv/bin/python training/residual_decay_experiment.py
-```
-
-This changes only the cosine horizon to 80,000 updates (same 5,820-step warmup),
-evaluates the entire validation split every 5,000 updates, and preserves the
-training RNG stream across the added evaluations. It saves separate best
-checkpoints for raw NLL, legal NLL, legal accuracy, and raw accuracy. Results go to
-`out/experiments/<descriptive-run-name>/`, and findings are appended to the
-root `EXPERIMENT_HISTORY.md`. The reference and output root
-can be selected with `--reference-run` and `--out-dir`.
-
-A small local pilot compares both model types, ReLU versus LeakyReLU, and two
-training-set sizes. Run from the repository root:
-
-```sh
-.venv/bin/python training/experiment.py
-```
-
-Defaults: 32 and 128 training games, a fixed 16-game validation set, 8 convolution
-channels, a 32-dimensional feature/memory vector, 8 epochs, and four CPU threads.
-The full model remains 64 channels and 256 features. The pilot runs eight cases
-under `out/experiments/<descriptive-run-name>/`, with `experiment.json`, `comparison.png`,
-and per-case logs, checkpoints, metrics, and plots. Existing bot checkpoints are
-not replaced. Every case records the actual train/validation file list, seed,
-parameter count, optimizer-step count, and separate training/diagnostics timing.
-
-For a larger follow-up pilot:
-
-```sh
-.venv/bin/python training/experiment.py --train-games 128 512 --epochs 12
-```
-
-Use `--models recurrent` or `--activations leaky_relu` to restrict cases;
-`--channels`, `--hidden-size`, `--learning-rate`, `--seed`, and `--device` are
-also configurable. Within a model type, cases use identical initial weights,
-nested seeded training subsets, and the same disjoint validation games. These
-short one-seed runs measure early behavior; they do not establish full-scale
-convergence, playing strength, or GPU throughput.
-
-For a controlled comparison of CNN size, run:
-
-```sh
-.venv/bin/python training/size_experiment.py
-```
-
-This uses one seed (7980), 512 training games, 64 fixed validation games, ReLU,
-Adam at 0.001, and batches of 128. It compares 8 channels / 32 features against
-64 channels / 256 features at exactly 200, 1,000, and 2,000 optimizer updates.
-Both models see identical shuffled full batches; SHA-256 hashes verify the
-cumulative input streams at each checkpoint. Training metrics average over each
-interval between checkpoints; validation metrics describe the checkpoint itself.
-Runs use CPU with four threads and save under `out/experiments/<descriptive-run-name>/`.
-Each contains a shared data manifest, `experiment.json`, `comparison.png`, and
-per-model metrics, checkpoints, plots, initial activation statistics, and final
-histograms. Existing bot checkpoints are not overwritten. Optional arguments
-include `--checkpoints 200 1000 2000`, `--train-games 512`, `--val-games 64`, and
-`--threads 4`. A single seed gives a diagnostic comparison, not an estimate of
-variation across training seeds.
-
-To repeat the size comparison with AdamW and weight decay 0.01:
-
-```sh
-.venv/bin/python training/size_experiment.py --optimizer adamw --weight-decay 0.01
-```
-
-For AdamW with learning rate 1e-4 and betas (0.9, 0.99):
-
-```sh
-.venv/bin/python training/size_experiment.py --optimizer adamw \
-  --learning-rate 1e-4 --beta-1 0.9 --beta-2 0.99 \
-  --weight-decay 0.01 --eps 1e-8
-```
-
-For only the small CNN, with three epochs of linear warmup from 1e-4 to 1e-3,
-then five epochs of cosine decay to 1e-5:
-
-```sh
-.venv/bin/python training/size_experiment.py --sizes small --optimizer adamw \
-  --learning-rate 1e-4 --beta-1 0.9 --beta-2 0.99 \
-  --weight-decay 0.01 --eps 1e-8 \
-  --warmup-epochs 3 --decay-epochs 5 --peak-lr 1e-3 --end-lr 1e-5
-```
-
-Use `--sizes medium --train-games 2560` with the same optimizer and schedule
-arguments to train the medium CNN (32 channels / 128 features) on 2,560 games.
-The small CNN has 8 channels / 32 features; original has 64 / 256.
-
-Add `--conv-init he_normal` to initialize only Conv2d weights with He normal
-(`fan_in`, ReLU gain). Biases and linear layers keep their original initialization.
-The default remains unchanged. Initialization choice is recorded in settings,
-per-model metrics, and checkpoints.
-
-Add `--batch-norm` for `Conv2d → BatchNorm2d → ReLU` in both convolution blocks.
-It defaults off, keeps existing convolution/ReLU names and weight initialization,
-and records the architecture choice in checkpoint `model_config`. Validation and
-bot inference use saved running statistics in eval mode.
-
-For a larger dataset with a fixed schedule in optimizer updates, use
-`--warmup-updates 5820 --decay-updates 9700` instead of `--warmup-epochs`.
-Also supply `--checkpoints 1940 3880 5820 7760 9700 11640 13580 15520`.
-The last checkpoint must equal the sum of warmup and decay updates. This keeps
-the LR trajectory and training budget fixed when changing the number of games.
-
-Scheduled runs evaluate and save checkpoints after every epoch, overriding
-`--checkpoints`. An epoch is one shuffled pass through all full training batches;
-the final incomplete batch is dropped. LR changes after each optimizer update,
-and the actual LR used for every update is saved and plotted. Checkpoints also
-include optimizer and scheduler state.
-
-The original command continues to use Adam with zero weight decay. Optimizer and
-weight decay are recorded in the experiment settings and checkpoints.
+The older size, stability, activation/recurrence and residual-decay comparison
+drivers have been archived with their original helper and operating instructions.
+Their results remain under `out/experiments/`; see the
+[cleanup recovery index](docs/CODE_CLEANUP.md) for source recovery.
 
 Channel, sparsity, and memory-saturation plots are no longer generated. The JSON
 retains activation statistics, and `dormant_features.png` tracks inactive
 features throughout training.
 
-Every new training run creates `out/<UTC-timestamp>-<model-type>/`:
+Every new training run writes to `out/experiments/<descriptive-run-name>/` (or `--run-dir`):
 
 - `metrics.json`: configuration and per-epoch loss, accuracy, learning rates,
   layer/global gradient L2 statistics, clipping frequency, and validation
@@ -535,7 +389,7 @@ Additional diagnostics are saved each epoch:
 - `update_to_weight.png`: actual Adam parameter changes divided by pre-update
   parameter L2, per layer (including bias), with median/p95. JSON also records
   absolute update and parameter norms. Sampling is every 100 optimizer steps
-  by default, every 10 in the pilot; the first step of each epoch is sampled.
+  by default; the first step of each epoch is sampled.
 - `dormant_features.png`: fraction of channels with mean absolute activation
   at most 0.01 times their layer's average. Per-channel mean-absolute activity,
   normalized activity scores, and variation of channel means across observations

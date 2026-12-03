@@ -9,3 +9,7 @@ evaluation_results/
 build/
 out/
 logs/
+
+# Frozen tournament configurations are source inputs.
+!experiments/rosters/*.json
+!experiments/fixtures/misty_guard_reversals.json

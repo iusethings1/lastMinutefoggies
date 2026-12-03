@@ -1,8 +1,26 @@
 # PPO training
 
-Experiment results, metrics, and takeaways are maintained in [RL_EXPERIMENT_HISTORY.md](../RL_EXPERIMENT_HISTORY.md).
+For a separate400-update wide outcome experiment using AdamW with a single1e-5
+learning rate for encoder, actor and critic, see [WIDE_ADAMW.md](WIDE_ADAMW.md).
+Submit `sbatch jobs/wide_adamw.sbatch`; this uses an isolated experiment directory
+and never resumes or overwrites the existing wide Adam run.
 
-Experimental findings belong in [EXPERIMENT_HISTORY.md](../EXPERIMENT_HISTORY.md).
+Experiment results, metrics, and takeaways are maintained in [RL_EXPERIMENT_HISTORY.md](../docs/RL_EXPERIMENT_HISTORY.md).
+
+Frozen top-policy round robin (no training): run
+`.venv/bin/python -m experiments evaluate top-policies --workers 4` from the repository root.
+The default roster contains the nine available distinct actors from the boosted
+top-ten benchmark table: unavailable outcome400 was replaced by already-listed
+outcome800. Each pair plays100 games across five seeds with balanced colors.
+Outputs include immutable snapshots/hashes, resumable matchup JSON, per-game
+outcomes, color/seed scores and critic metrics under
+`out/experiments/top-policies-round-robin-20261107/`. Rerunning resumes completed
+pairs. Use `--out` for a new experiment and `--roster` for a custom JSON list of
+`{label, path, best, expected_update}` entries. Run
+`.venv/bin/python -m experiments report top-policies` after completion to validate
+accounting and produce the Markdown standings and pairwise score heatmap.
+
+Experimental findings belong in [EXPERIMENT_HISTORY.md](../docs/EXPERIMENT_HISTORY.md).
 This document describes the training interface and operating commands.
 
 The actor starts from an existing **feedforward** checkpoint: its CNN/residual
@@ -131,7 +149,7 @@ the preceding completed pair of checkpoints.
 On the cluster use the same sbatch script with --pair:
 
 ```bash
-sbatch rl/ppo.sbatch --pair \
+sbatch jobs/ppo.sbatch --pair \
   --first out/cluster/full-cnn-27800942/best_policy.pt \
   --second out/cluster/residual-medium-27890681/best_policy.pt \
   --eval-opponent out/cluster/full-cnn-27800942/best_policy.pt \
@@ -349,6 +367,10 @@ current training weights. The exported bot contains only inference weights, with
 optimizer/history. The output contains the existing standalone neural bot, shared runtime, and PPO
 weights. It speaks the same game contract as every other bot. The bundled loader
 honors PPO's saved temperature; the original checkpoint topology is unchanged.
+For an equal two-policy blend, pass `--alternate-checkpoint` with a second boosted
+feedforward checkpoint at the same inference temperature. The bundled agent
+averages the two distributions after masking and normalizing legal moves. The
+local evaluator freezes both weights and records both checkpoint hashes.
 
 ## Cluster
 
@@ -359,7 +381,7 @@ server checkpoint paths; old cluster runs may still live in `out/cluster/`:
 ```bash
 cd ~/fow
 mkdir -p logs out/rl
-sbatch rl/ppo.sbatch \
+sbatch jobs/ppo.sbatch \
   --init-checkpoint out/cluster/residual-medium-27890681/best_policy.pt \
   --opponent out/cluster/residual-medium-27890681/best_policy.pt \
   --opponent out/cluster/full-cnn-27800942/best_policy.pt \
@@ -372,7 +394,7 @@ The script requests one GPU, four CPU cores, 32 GiB and six hours. Results go to
 `out/rl/residual-c32-h128-518d814dce/` for this variant; the Slurm job ID no longer
 creates a new model directory. Monitor `logs/ppo-JOBID.out/.err`. Repeat the same
 sbatch command with a higher --updates total to continue, or use:
-`sbatch rl/ppo.sbatch --resume out/rl/residual-c32-h128-518d814dce/policy.pt --updates 400`.
+`sbatch jobs/ppo.sbatch --resume out/rl/residual-c32-h128-518d814dce/policy.pt --updates 400`.
 No cluster training is launched by installing this infrastructure.
 
 ## Validation and references
@@ -390,12 +412,22 @@ An explicit `--gae-lambda 1` may be supplied when resuming (including paired tra
 
 History CNNs use `model_config.history_frames` (default1 preserves old models and canonical variant IDs). The shared history buffer updates on every own fog observation received by the game protocol, newest frame first, with unknown padding at game start. Imitation replay examples, probes, in-process agents, PPO recorded tokens, and standalone exports share this ordering. `training/train.py --history-frames 4 --split-manifest PATH` trains on four stacked views using the existing trainer and diagnostics. A separate history-prefixed canonical RL directory prevents overwriting older architectures.
 
-The reproducible local pilot pipeline is `work/run_history_cnn_experiment.py`: current-view imitation control and history imitation on the same split, frozen-opponent PPO for the history model, then multi-seed cross-play. Status/recipe: `out/experiments/history4-cnn-imitation-then-ppo-pilot/pipeline.json`; operational restart reruns that script and resumes completed epoch/update boundaries. Experimental findings belong in the root RL report.
+The reproducible local pilot pipeline is `experiments/run/history_cnn_experiment.py`: current-view imitation control and history imitation on the same split, frozen-opponent PPO for the history model, then multi-seed cross-play. Status/recipe: `out/experiments/history4-cnn-imitation-then-ppo-pilot/pipeline.json`; operational restart reruns that script and resumes completed epoch/update boundaries. Experimental findings belong in the root RL report.
 
 `boosted_cnn` uses `model_config.boosted=true`, a fixed boosted_v1 feature schema
 (20 own-turn observation/action records plus last-seen/age,visibility and castling).
 Shared inference/rollouts/probes/export use identical packed tokens and schema.
 It is a feedforward learner, distinct from raw `history_frames` stacking; those
-input modes cannot be combined. Pretrain with `training/boosted_cnn.sbatch`;
+input modes cannot be combined. Pretrain with `jobs/boosted_cnn.sbatch`;
 future PPO auto-uses a separate boosted-cnn canonical variant. Full pretraining
-setup/recipe is in root EXPERIMENT_HISTORY.md, stage49, and training/CLUSTER.md.
+setup/recipe is in docs/EXPERIMENT_HISTORY.md, stage49, and docs/CLUSTER.md.
+
+
+## Policy-space response oracles (PSRO)
+
+The population-based loop is implemented in `rl/psro/`. See [PSRO operations and
+conventions](psro/README.md) for immutable policy imports, color-balanced payoff
+evaluation, the approximate meta-strategy solver, weighted PPO response training,
+resume behavior, metrics, and Slurm commands. Start with `python -m rl.psro --help`.
+The existing paired PPO mode above remains a separate two-learner experiment.
+Installing PSRO infrastructure does not start a population or train any real model.

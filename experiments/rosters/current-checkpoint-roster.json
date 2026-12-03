@@ -1,0 +1,32 @@
+[
+  [
+    "Full CNN supervised",
+    "out/experiments/full-data-plain-cnn-adamw-bn-8epochs-job27800942/best_policy.pt",
+    false
+  ],
+  [
+    "Residual supervised",
+    "out/experiments/residual-medium-27890681/best_policy.pt",
+    false
+  ],
+  [
+    "Full CNN RL latest1200",
+    "out/rl/cnn-c64-h256-8ebd1cf653/policy.pt",
+    false
+  ],
+  [
+    "Full CNN RL best1170",
+    "out/rl/cnn-c64-h256-8ebd1cf653/policy.pt",
+    true
+  ],
+  [
+    "Residual RL latest1200",
+    "out/rl/residual-c32-h128-518d814dce/policy.pt",
+    false
+  ],
+  [
+    "Residual RL best1200",
+    "out/rl/residual-c32-h128-518d814dce/policy.pt",
+    true
+  ]
+]

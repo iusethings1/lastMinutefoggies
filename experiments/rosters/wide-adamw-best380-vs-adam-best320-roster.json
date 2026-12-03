@@ -1,0 +1,14 @@
+[
+  {
+    "label": "Wide AdamW best380",
+    "path": "out/experiments/boosted-outcome-wide-ppo-adamw-lr1e-5-400/run/policy.pt",
+    "best": true,
+    "expected_update": 380
+  },
+  {
+    "label": "Wide Adam best320",
+    "path": "out/rl/boosted-outcome-cnn-c64-h256-68076ee2fe/policy.pt",
+    "best": true,
+    "expected_update": 320
+  }
+]

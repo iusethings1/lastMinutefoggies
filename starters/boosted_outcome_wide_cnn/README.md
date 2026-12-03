@@ -15,7 +15,7 @@ label eligibility/masking,full-data split,seed7980,50epochs and AdamW schedule.
 Train from scratch;best checkpoint remains selected by legal move accuracy.
 See ../boosted_outcome_cnn/README.md for shared loss/feature details.
 
-Launch `sbatch training/boosted_outcome_wide_cnn.sbatch` from repo root.
+Launch `sbatch jobs/boosted_outcome_wide_cnn.sbatch` from repo root.
 Existing .venv-cnn is activated by the job. Outputs
 out/experiments/boosted-outcome-wide-cnn-JOBID,logs of the same prefix.
 OneGPU,4CPUs,32GiB,6hours per allocation;50epochs may require multiple

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fine-tune an existing feedforward FOW checkpoint with on-policy PPO."""
 import argparse
+import copy
 import json
 import hashlib
 from pathlib import Path
@@ -59,7 +60,7 @@ def parse_args(argv=None):
     defaults=PPOConfig()
     for key in defaults.__dict__:
         value=getattr(defaults,key)
-        p.add_argument('--'+key.replace('_','-'),type=int if isinstance(value,int) else float,
+        p.add_argument('--'+key.replace('_','-'),type=type(value),
                        default=None if key=='temperature' else value)
     args=p.parse_args(argv)
     if args.resume and args.init_checkpoint:
@@ -84,7 +85,10 @@ def parse_args(argv=None):
             explicit.discard('init_checkpoint')
         if saved['training_log'].get('reward_scheme') != {'win': 1., 'loss': -1., 'draw': .1}:
             p.error('This checkpoint used a different reward scheme. Start a new run with --init-checkpoint to use draw +0.1; historical rewards must not be mixed on resume.')
-        previous=saved['settings']
+        previous=dict(saved['settings'])
+        # Checkpoints predating configurable optimizers used Adam without decay.
+        previous.setdefault('optimizer','adam')
+        previous.setdefault('weight_decay',0.)
         for key in explicit-{'resume','updates','device','threads','run_dir','gae_lambda'}:
             old=previous[key]
             value=getattr(args,key)
@@ -115,6 +119,8 @@ def parse_args(argv=None):
             0<=args.target_kl<float('inf') and 0<=args.value_coefficient<float('inf') and
             0<=args.entropy_coefficient<float('inf') and 0<=args.increment<float('inf')):
         p.error('Invalid PPO/discount/time settings')
+    if args.optimizer not in ('adam','adamw') or not 0<=args.weight_decay<float('inf'):
+        p.error('Choose optimizer adam/adamw and finite nonnegative weight decay')
     return args
 
 
@@ -156,7 +162,8 @@ def train(args):
         steps.close()
 
 
-def training_steps(args, partner=None, save=save_checkpoint):
+def training_steps(args, partner=None, save=save_checkpoint, evaluation_context=None,
+                   evaluation_device=None, evaluation_threads=None):
     """Yield collection requests so single and paired training share the same lifecycle."""
     torch.set_num_threads(args.threads)
     device='cuda' if args.device=='auto' and torch.cuda.is_available() else 'cpu' if args.device=='auto' else args.device
@@ -201,13 +208,27 @@ def training_steps(args, partner=None, save=save_checkpoint):
                  inference_modes='eval: dropout off, BN running statistics fixed, weights trainable',
                  updates=[],evaluations=[],activation_diagnostics=[])
         completed=0;history=[];best_score=-1.;best_policy=None
+    # Preserve prior benchmark incumbents inside the single canonical file when
+    # PSRO establishes a different fixed selection benchmark. Ordinary PPO calls
+    # keep their current context and prior behavior.
+    selection_bests = dict(source.get('selection_bests', {}))
+    previous_context = source.get('evaluation_context')
+    selected_context = evaluation_context if evaluation_context is not None else previous_context
+    if selected_context != previous_context:
+        selection_bests[previous_context or 'legacy'] = dict(best_score=best_score, best_policy=best_policy)
+        previous = selection_bests.get(selected_context, {})
+        best_score = previous.get('best_score', -1.)
+        best_policy = previous.get('best_policy')
+        log.setdefault('evaluation_context_changes', []).append(dict(after_update=completed,
+                    previous=previous_context, current=selected_context))
     opponents=args.opponent or []
     commands=args.opponent_command or []
     if not opponents and not commands and not args.self_play:opponents=BASELINES
     pool=OpponentPool(opponents,commands,device) if partner is None else None
     eval_checkpoints=args.eval_opponent if args.eval_opponent is not None else ([] if args.eval_command else BASELINES)
+    eval_device=evaluation_device or device
     eval_pool=OpponentPool(eval_checkpoints,
-                           args.eval_command or [],device) if args.eval_every else None
+                           args.eval_command or [],eval_device) if args.eval_every else None
     if args.resume:
         # All architecture/opponent initialization is finished before restoring RNG.
         torch.set_rng_state(source['torch_rng_state'].cpu())
@@ -232,6 +253,7 @@ def training_steps(args, partner=None, save=save_checkpoint):
                     optimizer_state_dict=optimizer.state_dict(),torch_rng_state=torch.get_rng_state(),
                     cuda_rng_state_all=torch.cuda.get_rng_state_all() if device=='cuda' else None,
                     python_rng_state=random.getstate(),opponent_history=history,best_score=best_score,best_policy=best_policy,
+                    evaluation_context=selected_context,selection_bests=selection_bests,
                     settings=settings(args),training_log=log,source_checkpoint=str(args.init_checkpoint))
 
     def evaluation(iteration):
@@ -244,10 +266,21 @@ def training_steps(args, partner=None, save=save_checkpoint):
                 # Names may contain paths; use stable opponent index instead.
                 opponent_index=[n for n,f in eval_pool.static].index(name)
                 write_json(folder/f'opponent-{opponent_index}-game-{index:03d}.json',data)
-        scores=evaluate(model,eval_pool.static,args.eval_games,args.temperature,args.max_plies,
-                        args.base_time,args.increment,args.eval_seed,replay,gamma=args.gamma)
+        # PSRO can retain the historical CPU benchmark protocol while PPO uses
+        # CUDA. Evaluate an isolated copy; never move or mutate the learner.
+        previous_threads=torch.get_num_threads()
+        try:
+            if evaluation_threads is not None:torch.set_num_threads(evaluation_threads)
+            current_device=next(model.parameters()).device
+            requested_device=torch.device(eval_device)
+            same_device=current_device.type==requested_device.type and (requested_device.index is None or current_device.index==requested_device.index)
+            target=model if same_device else copy.deepcopy(model).to(eval_device).eval()
+            scores=evaluate(target,eval_pool.static,args.eval_games,args.temperature,args.max_plies,
+                            args.base_time,args.increment,args.eval_seed,replay,gamma=args.gamma)
+        finally:
+            if evaluation_threads is not None:torch.set_num_threads(previous_threads)
         score=sum(v['score'] for v in scores.values())/len(scores)
-        log['evaluations'].append(dict(update=iteration,mean_score=score,
+        log['evaluations'].append(dict(update=iteration,evaluation_context=selected_context,evaluation_device=str(eval_device),evaluation_threads=evaluation_threads or args.threads,mean_score=score,
                                       mean_reward=sum(v['mean_reward'] for v in scores.values())/len(scores),opponents=scores))
         if score>best_score:
             best_score=score
@@ -258,6 +291,7 @@ def training_steps(args, partner=None, save=save_checkpoint):
 
     try:
         if not args.resume:evaluation(0)
+        elif selected_context != previous_context:evaluation(completed)
         for iteration in range(completed+1,args.updates+1):
             training_pool=pool.training(model,args.self_play,history,args.temperature) if pool else []
             replay_index=0
@@ -269,6 +303,7 @@ def training_steps(args, partner=None, save=save_checkpoint):
                     write_json(folder/f'game-{replay_index:03d}.json',data)
                 replay_index+=1
             batch,games,rollout_seconds=yield dict(model=model,args=args,iteration=iteration,folder=run_dir,replay=replay,
+                                  opponents=training_pool,
                                   collect=lambda:collect(model,training_pool,args.games_per_update,args.temperature,args.gamma,
                                                          args.gae_lambda,args.max_plies,args.base_time,args.increment,replay))
             if not log.setdefault('activation_diagnostics',[]):

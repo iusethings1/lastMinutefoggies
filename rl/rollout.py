@@ -16,8 +16,8 @@ def outcome(result, side):
     return 'wins' if (result == '1-0') == side else 'losses'
 
 
-def terminal_reward(result, side):
-    return {'wins': 1., 'losses': -1., 'draws': .1}[outcome(result, side)]
+def terminal_reward(result, side, *, draw_reward=.1):
+    return {'wins': 1., 'losses': -1., 'draws': draw_reward}[outcome(result, side)]
 
 
 def discounted_returns(decisions, reward, gamma):
@@ -60,8 +60,9 @@ class Batch:
 
 class Trajectories:
     """Build one policy's batch without mixing trajectories or player perspectives."""
-    def __init__(self, gamma, gae_lambda):
+    def __init__(self, gamma, gae_lambda, *, draw_reward=.1):
         self.gamma, self.gae_lambda = gamma, gae_lambda
+        self.draw_reward = draw_reward
         self.transitions, self.advs, self.returns, self.discounted, self.reports = [], [], [], [], []
 
     def add(self, agent, replay, side, opponent):
@@ -69,7 +70,7 @@ class Trajectories:
             raise RuntimeError(f"Game failed: {replay['reason']} ({replay.get('failedSide')})")
         if not agent.transitions:
             raise RuntimeError('Game yielded no learner decisions')
-        reward = terminal_reward(replay['result'], side)
+        reward = terminal_reward(replay['result'], side, draw_reward=self.draw_reward)
         a, r = advantages([t.value for t in agent.transitions], reward, self.gamma, self.gae_lambda)
         self.transitions.extend(agent.transitions); self.advs.append(a); self.returns.append(r)
         self.discounted.append(discounted_returns(len(a), reward, self.gamma))

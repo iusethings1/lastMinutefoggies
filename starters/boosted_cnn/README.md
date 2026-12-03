@@ -8,7 +8,7 @@ The learned policy is feedforward. Input history is maintained by the shared
 runtime, using only this player's observations and executed own moves.
 Current target moves and hidden referee boards are never inputs.
 
-Train with `sbatch training/boosted_cnn.sbatch` from the repository root.
+Train with `sbatch jobs/boosted_cnn.sbatch` from the repository root.
 Results go to `out/experiments/boosted-cnn-JOBID/`; copy the selected
 `best_policy.pt` here as `policy.pt` when you want to use this directory in
 an arena. It uses the same game protocol and shared bot runtime as other CNNs.
