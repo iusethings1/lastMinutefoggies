@@ -197,3 +197,19 @@ def test_zero_reach_infoset_keeps_regret():
     result = solver.solve_iteration()
     assert result.cfv[("R",)] == {"a": 0.0, "b": 0.0}
     assert solver.state.regret[("R",)] == frozen
+
+
+# -- partial (zero-reach) pruning: exact for regrets and the last iterate -----
+
+
+@pytest.mark.parametrize("game", [KuhnRoot, Worlds, Dominated])
+def test_zero_reach_pruning_matches_unpruned(game):
+    full = ReferencePCFRPlus(GameTree(game()))
+    pruned = ReferencePCFRPlus(GameTree(game()), prune_zero_reach=True)
+    for _ in range(300):
+        a, b = full.solve_iteration(), pruned.solve_iteration()
+        assert a.last_iterate == b.last_iterate
+        assert full.state.regret == pruned.state.regret
+        assert full.state.last_instant_regret == pruned.state.last_instant_regret
+        assert full.current == pruned.current
+    assert pruned.nodes_visited < full.nodes_visited

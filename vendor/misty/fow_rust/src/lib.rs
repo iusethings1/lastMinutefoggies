@@ -2203,6 +2203,9 @@ struct ActionStats {
     visit_count: u64,
     value_sum: f64,
     value_sq_sum: f64,
+    /// Regret accumulated by the current `equilibrium_pass_cf` pass, applied
+    /// once per infoset at the end of the pass (0 otherwise).
+    pending: f64,
 }
 
 /// Per-infoset CFR state — one map of per-action stats, mirroring the six
@@ -2213,6 +2216,10 @@ struct ActionStats {
 struct EqInfoset {
     visits: u64,
     actions: FxHashMap<u32, ActionStats>,
+    /// Side to move, recorded by `eq_traverse_cf` (None = never visited there).
+    owner_white: Option<bool>,
+    /// Holds `pending` regret in the current `equilibrium_pass_cf` pass.
+    touched: bool,
 }
 
 #[pyclass]
@@ -2481,18 +2488,19 @@ fn eq_traverse(
 /// it a standard CFR update (checked against `cfr/reference_pcfr.py` on Kuhn):
 /// * each instantaneous regret is weighted by the counterfactual reach
 ///   `cf_reach` (root weight x opponent action probabilities above the node);
-/// * regret writes are deferred into `pending` and applied once per infoset
+/// * regret writes are deferred into `ActionStats::pending` and applied once per infoset
 ///   after the pass, so every node of an infoset sees the same iterate and the
 ///   PCFR+ threshold `max(R + r, 0)` acts on the infoset's summed regret.
 /// PUCT bookkeeping and `last_strategy` are recorded as in `eq_traverse`.
 fn eq_traverse_cf(
     nodes: &[EqNode],
     infosets: &mut [EqInfoset],
-    pending: &mut FxHashMap<(u32, u32), f64>,
+    touched: &mut Vec<u32>,
     node_id: u32,
     traverser_white: bool,
     perspective_white: bool,
     cf_reach: f64,
+    prune_zero_reach: bool,
 ) -> f64 {
     let nid = node_id as usize;
     if nodes[nid].is_terminal {
@@ -2507,13 +2515,14 @@ fn eq_traverse_cf(
     let keys = &nodes[nid].child_keys;
     let strategy = eq_current_strategy(&infosets[iset as usize], keys);
     infosets[iset as usize].visits += 1;
+    infosets[iset as usize].owner_white = Some(nodes[nid].to_move_white);
     let n = nodes[nid].child_nodes.len();
     if nodes[nid].to_move_white == traverser_white {
         let mut action_values = vec![0.0f64; n];
         for i in 0..n {
             action_values[i] = eq_traverse_cf(
-                nodes, infosets, pending, nodes[nid].child_nodes[i],
-                traverser_white, perspective_white, cf_reach,
+                nodes, infosets, touched, nodes[nid].child_nodes[i],
+                traverser_white, perspective_white, cf_reach, prune_zero_reach,
             );
         }
         let mut node_value = 0.0f64;
@@ -2521,11 +2530,15 @@ fn eq_traverse_cf(
             node_value += strategy[i] * action_values[i];
         }
         let im = &mut infosets[iset as usize];
+        if !im.touched {
+            im.touched = true;
+            touched.push(iset);
+        }
         for i in 0..n {
             let k = keys[i];
             let av = action_values[i];
-            *pending.entry((iset, k)).or_insert(0.0) += cf_reach * (av - node_value);
             let stats = im.actions.entry(k).or_default();
+            stats.pending += cf_reach * (av - node_value);
             stats.last_strategy = strategy[i];
             stats.visit_count += 1;
             stats.value_sum += av;
@@ -2535,9 +2548,14 @@ fn eq_traverse_cf(
     } else {
         let mut node_value = 0.0f64;
         for i in 0..n {
+            // Partial pruning: a zero-probability opponent action has zero
+            // counterfactual reach below it and adds 0 to node_value.
+            if prune_zero_reach && strategy[i] == 0.0 {
+                continue;
+            }
             let child_value = eq_traverse_cf(
-                nodes, infosets, pending, nodes[nid].child_nodes[i],
-                traverser_white, perspective_white, cf_reach * strategy[i],
+                nodes, infosets, touched, nodes[nid].child_nodes[i],
+                traverser_white, perspective_white, cf_reach * strategy[i], prune_zero_reach,
             );
             node_value += strategy[i] * child_value;
         }
@@ -3531,11 +3549,20 @@ impl EqEngine {
     /// not used by any existing profile). Alternating: the perspective player
     /// updates first, then the opponent against the updated strategy.
     /// `root_weights[i]` is root i's chance probability (any positive scale).
+    ///
+    /// `prune_zero_reach` (partial pruning, App. C.6): skip opponent branches
+    /// played with probability exactly 0 and roots of weight 0. Regrets and
+    /// strategies match the unpruned pass: each infoset of the traverser that
+    /// the pass did not reach gets prediction `last_regret = 0`, as its
+    /// unpruned update would. PUCT bookkeeping inside skipped subtrees is not
+    /// updated.
+    #[pyo3(signature = (root_ids, perspective_white, root_weights, prune_zero_reach=false))]
     fn equilibrium_pass_cf(
         &mut self,
         root_ids: Vec<u32>,
         perspective_white: bool,
         root_weights: Vec<f64>,
+        prune_zero_reach: bool,
     ) -> PyResult<()> {
         if root_weights.len() != root_ids.len() {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -3544,20 +3571,41 @@ impl EqEngine {
                 root_ids.len()
             )));
         }
-        let mut pending: FxHashMap<(u32, u32), f64> = FxHashMap::default();
+        let mut touched: Vec<u32> = Vec::new();
         for &traverser in &[perspective_white, !perspective_white] {
-            pending.clear();
             for (&r, &w) in root_ids.iter().zip(root_weights.iter()) {
+                if prune_zero_reach && w == 0.0 {
+                    continue;
+                }
                 eq_traverse_cf(
-                    &self.nodes, &mut self.infosets, &mut pending,
-                    r, traverser, perspective_white, w,
+                    &self.nodes, &mut self.infosets, &mut touched,
+                    r, traverser, perspective_white, w, prune_zero_reach,
                 );
             }
-            for (&(iset, k), &r) in pending.iter() {
-                let stats = self.infosets[iset as usize].actions.entry(k).or_default();
-                stats.regret = (stats.regret + r).max(0.0);
-                stats.last_regret = r;
+            // Every action of a touched infoset is updated: one not seen at any
+            // node visited this pass has zero counterfactual reach, so r = 0.
+            for &iset in &touched {
+                let is = &mut self.infosets[iset as usize];
+                for stats in is.actions.values_mut() {
+                    let r = stats.pending;
+                    stats.regret = (stats.regret + r).max(0.0);
+                    stats.last_regret = r;
+                    stats.pending = 0.0;
+                }
             }
+            if prune_zero_reach {
+                for is in self.infosets.iter_mut() {
+                    if is.owner_white == Some(traverser) && !is.touched {
+                        for stats in is.actions.values_mut() {
+                            stats.last_regret = 0.0;
+                        }
+                    }
+                }
+            }
+            for &iset in &touched {
+                self.infosets[iset as usize].touched = false;
+            }
+            touched.clear();
         }
         Ok(())
     }
@@ -3677,6 +3725,28 @@ impl EqEngine {
     /// filter). Read-only; used by the KLUSS eq-prune audit to size the gap
     /// between the tree the eq pass WALKS (all nodes) and the subgame KLUSS
     /// would bound it to (keep).
+    /// Scope counters (Obscuro parity K2.1). `infoset_visits` is the cumulative
+    /// number of internal nodes visited by equilibrium passes since the last
+    /// reset (only the traversals increment `visits`); divide a delta by the
+    /// passes run to get nodes visited per pass. `internal_nodes` counts
+    /// expanded non-terminal nodes; `kluss_keep` is the keep-set size (0 = no
+    /// KLUSS filter), which restricts leaf selection only, not the passes.
+    fn scope_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let d = pyo3::types::PyDict::new(py);
+        let internal = self
+            .nodes
+            .iter()
+            .filter(|n| !n.is_terminal && !n.child_nodes.is_empty())
+            .count();
+        let visits: u64 = self.infosets.iter().map(|i| i.visits).sum();
+        d.set_item("nodes", self.nodes.len())?;
+        d.set_item("internal_nodes", internal)?;
+        d.set_item("infosets", self.infosets.len())?;
+        d.set_item("kluss_keep", self.kluss_keep.as_ref().map_or(0, |k| k.len()))?;
+        d.set_item("infoset_visits", visits)?;
+        Ok(d)
+    }
+
     fn tree_kluss_sizes(&self) -> (usize, usize) {
         (
             self.nodes.len(),

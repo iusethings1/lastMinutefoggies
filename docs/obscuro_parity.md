@@ -57,9 +57,9 @@ Line numbers refer to tag `misty-baseline-5ba2c31-local`.
 | Local initialisation at a new infoset | §C.5: "placing all weight on the best child of z as evaluated by Stockfish" | `lib.rs:3200-3240` `seed_expansion` | Sets regret 1 on the best child and 0 elsewhere. It does this on **every** expansion, overwriting accumulated regrets at an infoset that other nodes already share. | Seed only on the first creation of an infoset. Confirm the semantics with Jesus. | approximate (K1.4) |
 | Solver result interface (last iterate, values, CFVs, reach, diagnostics) | §C.7–C.8 | `gt_cfr.py:751-790` `MultiRootGTCFRSolution` | Root strategy, action values, iteration count, `t_half`, component timings. | Per-infoset CFVs, reach weights, average strategy and Nash gap are missing. | missing (K1.5) |
 | Kuhn / small-game validation | §C.7 | `cfr/reference_pcfr.py`, `cfr/exploitability.py`, `tests/test_reference_pcfr.py`, `tests/test_eq_pass_cf.py` | Reference full-width PCFR+: Kuhn value −1/18, P1's unique equilibrium actions, average gap 5.9e-9 at 2000 iterations, last-iterate gap reported separately; exact matching-pennies gaps; a nonuniform multi-root chance game; zero-reach rule. `EqEngine` is exercised on Kuhn via `add_node`/`link_children`. | Leduc-sized fixture and Jesus's LP oracle when available. | verified (K1.4) |
-| Partial pruning | §C.6 remark 2 (cites Brown & Sandholm 2015; not defined further) | — | None in `EqEngine`. KLUSS keep-sets only restrict leaf selection. (`FOW_NO_PRUNE` refers to belief-update pruning, which is unrelated.) | Implement zero-reach pruning first and keep it separate from negative-regret pruning. | missing; underspecified (K2) |
-| Scope counters (nodes in scope vs visited) | §C.6 | `lib.rs` `tree_kluss_sizes`, `memory_stats` (`:3692`) | Total nodes and the keep-set size are available. | No per-pass visited count. | missing (K2.1) |
-| Expansion cap | — | `engine_profile.py:406` `expansion_budget=2000`; `gt_cfr.py:1959` | The fixed budget stops expansion after 2000 leaves; the paper averages 1.07M nodes per search. | Lift in `obscuro-repro` (joint profile) once time guards are in place. | approximate (K2.5/K3) |
+| Partial pruning | §C.6 remark 2 (cites Brown & Sandholm 2015; not defined further); summarised Fig. 11 "no need to explore nodes to which the opponent does not play" | `cfr/reference_pcfr.py` `prune_zero_reach`; `EqEngine.equilibrium_pass_cf(..., prune_zero_reach=True)` | Zero-reach pruning: skip opponent and chance branches with probability exactly 0 (PCFR+ produces exact zeros). The PCFR+ prediction of an infoset the pass did not reach is set to 0, as the unpruned update would. Tests: regrets, predictions and strategies are identical to unpruned at every iteration on Kuhn, a multi-root chance game (which exercises the prediction reset) and a dominated-action game, in both the reference and Rust. Not maintained: average-strategy accumulation and PUCT statistics inside skipped subtrees. Negative-regret pruning (RBP) is not implemented: RM+/PCFR+ floor regrets at 0, so RBP's skip bounds do not carry over without further work. | Wire into the search with the cf pass. | verified (K2.2), zero-reach only |
+| Scope counters (nodes in scope vs visited) | §C.6 | `EqEngine.scope_stats()` (nodes, internal nodes, infosets, KLUSS keep-set, cumulative infoset visits); `bench_replay` records `internal_nodes`, `kluss_keep`, `visits_per_iter` | Equilibrium passes traverse the whole tree under the roots; the KLUSS keep-set restricts leaf selection only. | Restrict passes to the constructed subgame once Jesus's retained-subgame spec exists (M2). | verified (K2.1) |
+| Expansion cap | — | `engine_profile.py:406` `expansion_budget=2000`; `gt_cfr.py:1959` | Fixed budget of 2000 expansions per search; the time budget is checked every iteration, so lifting the cap is a profile setting. At 0.5 s the cap is not binding (median 496 iterations, about one expansion each). | Set in the joint `obscuro-repro` profile (M3); add a node or memory guard only if measurements show growth problems. | approximate (K2.5: no code needed) |
 | Exploring player alternation | §3.3 (odd/even iterations); §C.4 fn. 15 (after every expansion); the two disagree | `gt_cfr.py:2007, 2025` `t % 2 == 0` | Alternates per iteration. | Record which reading is used. | underspecified (K3) |
 | Expansion policy ½ x̃_Max + ½ x̃_PUCT | §C.4 (C = 1; check the printed constant in the PDF) | `lib.rs:2962-3030`; `gt_cfr.py:214-215`, `lib.rs:2300-2301` (`PUCT_C = 1.0`) | ½ uniform over the support + ½ PUCT argmax for the explorer; the opponent samples its current strategy. | Check against Fig. 12. Check starvation. | approximate (K3) |
 | Leaf evaluator | §C.5: Stockfish 14, MultiPV, **depth 11**, clamped to [−1, 1] as in ZS21 | `cfr/leaf_eval_stockfish.py:470-473` (depth `FOW_SF_LEAF_DEPTH`, default 1), `:67` `tanh(cp/500)` | SF14 in the pinned campaign (SF19 in development), depth 1, MultiPV, tanh scaling, mate = ±10000 cp, terminal king capture = ±1. | Depth 1 vs 11. The utility formula is underspecified (ZS21 clamp). | approximate (K3) |
@@ -67,6 +67,33 @@ Line numbers refer to tag `misty-baseline-5ba2c31-local`.
 | Opponent information at roots | §C.1: "At newly-added nodes h, the opponent is assumed to have perfect information" | `lib.rs:2913-2915` (roots get history hash 0 for both sides) | Opponent infosets after the roots depend only on the opponent's observations, so different root worlds can share an opponent infoset. | Probable deviation. Infoset semantics are Jesus's (J1); storage support is Akshat's. | approximate (raise with Jesus) |
 | Concurrency: 1 solver + 2 expanders, expanders stopped first | §3.4 | — | Single-threaded; the GIL is never released (no `allow_threads`); Rayon is used only for the belief. | All of it. | missing (K4) |
 | Time budget | App. D: 5 s main loop, excludes belief enumeration | `bots/misty/arena.py` (`--budget`); `cfr/time_manager.py` | v1.6 campaign: 0.5 s; the budget excludes the belief update. | Parity runs use 5 s. | approximate (M5) |
+
+## Performance (K2.3/K2.4)
+
+**Baseline search-loop profile.** v1.6, 0.5 s budget, 500k cap, SF19, first 459 decisions of `m0-baseline-v1.6-b0.5-cap500k-s1-r2`. Timings are `component_ms`, and expansion includes Stockfish.
+
+| Component | Share of search loop |
+|---|---|
+| Expansion (`expand_seed`) | 65% |
+| … of which Stockfish child evaluation (`sf_children`) | 53% |
+| Equilibrium passes (`eq_pass`) | 31% |
+| Leaf selection | 1.3% |
+| KLUSS | 1.0% |
+
+- Medians: 496 iterations, 8.5k tree nodes, 2.5k infosets.
+- 355 of 459 decisions searched a downsampled belief.
+
+**Pass cost on real trees.** Measured with `experiments/obscuro/bench_eq_pass.py`: 4 fixture positions, 400 iterations, 32 roots, about 13k nodes and 430 internal nodes per tree, 200 passes per mode.
+
+| Mode | Internal nodes visited per pass | Median pass time |
+|---|---|---|
+| Legacy full | 792–864 | 318–365 µs |
+| `cf` | 792–864 | 304–381 µs |
+| `cf` pruned | 519–691 | 162–251 µs |
+
+- The pruned cf pass is 1.45–2.0× faster than the legacy pass.
+- The first version of the cf pass deferred regrets in a per-pass `(infoset, action)` hash map and ran 20–55% slower than legacy. Keeping the pending regret in `ActionStats` with a touched-infoset list removed that gap; tests are unchanged.
+- Throughput is dominated by Stockfish expansion, not CFR. Pruning can at most recover part of the 31% spent in passes. The paper's 1.07M-node trees imply far cheaper per-node evaluation (K3).
 
 ## Jesus (J1–J4)
 

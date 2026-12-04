@@ -97,6 +97,7 @@ def replay_game(path: Path, perspective: chess.Color, args, profile) -> list[dic
                 sol = engine.last_solution
                 eq = engine._eq_engine
                 mem = eq.memory_stats() if eq is not None else {}
+                scope = eq.scope_stats() if eq is not None and hasattr(eq, "scope_stats") else {}
                 rows.append({
                     "game": path.name,
                     "perspective": "white" if perspective else "black",
@@ -111,6 +112,10 @@ def replay_game(path: Path, perspective: chess.Color, args, profile) -> list[dic
                     "n_roots": sol.n_roots if sol else None,
                     "tree_nodes": mem.get("n_nodes"),
                     "infosets": mem.get("n_infosets"),
+                    "internal_nodes": scope.get("internal_nodes"),
+                    "kluss_keep": scope.get("kluss_keep"),
+                    "visits_per_iter": round(scope["infoset_visits"] / sol.iterations, 1)
+                    if scope and sol and sol.iterations else None,
                     "component_ms": {k: round(v, 2) for k, v in sol.component_ms.items()} if sol else {},
                     "policy_action": strategy.last_policy_action,
                     "peak_rss_mb": _peak_rss_mb(),
@@ -140,7 +145,8 @@ def _quantiles(values: list[float]) -> dict:
 
 def summarize(rows: list[dict]) -> dict:
     metrics = ("belief_update_ms", "pick_ms", "search_loop_ms", "iterations",
-               "tree_nodes", "infosets", "belief_size")
+               "tree_nodes", "infosets", "internal_nodes", "kluss_keep",
+               "visits_per_iter", "belief_size")
     groups = {"all": rows}
     for name in ("opening", "middlegame", "endgame"):
         groups[name] = [r for r in rows if r["phase"] == name]

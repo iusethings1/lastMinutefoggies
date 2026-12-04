@@ -21,6 +21,13 @@ Game interface: the duck type from ``cfr/tabular.py`` (``is_terminal``,
 ``terminal_value(player)``, ``legal_moves()``, ``info_set_id()``,
 ``apply(action)``, ``to_move``), plus chance nodes with ``is_chance`` and
 ``chance_outcomes() -> [(outcome, prob)]``. The tree is expanded once.
+
+``prune_zero_reach=True`` is partial pruning (App. C.6; Brown and Sandholm
+2015): opponent and chance branches with probability exactly 0 are skipped.
+Their counterfactual reach is 0, so the regrets and the last iterate are
+unchanged; the PCFR+ prediction of a skipped infoset is set to 0, as an
+unpruned pass would. The average strategy is not maintained exactly: own-reach
+accumulation inside skipped subtrees is lost.
 """
 
 from __future__ import annotations
@@ -92,8 +99,10 @@ def _normalize(vec: dict) -> dict:
 class ReferencePCFRPlus:
     """Stable single-threaded reference solver: ``solve_iteration`` per call."""
 
-    def __init__(self, tree: GameTree):
+    def __init__(self, tree: GameTree, prune_zero_reach: bool = False):
         self.tree = tree
+        self.prune_zero_reach = prune_zero_reach
+        self.nodes_visited = 0
         self.state = SolverState()
         for key, acts in tree.actions.items():
             self.state.regret[key] = {a: 0.0 for a in acts}
@@ -108,17 +117,17 @@ class ReferencePCFRPlus:
     def _traverse(self, idx, player, own_reach, cf_reach, cfv, reach, cfr_acc):
         """Return ``player``'s expected utility below ``idx``; accumulate CFVs."""
         node = self.tree.nodes[idx]
+        self.nodes_visited += 1
         if node.kind == "terminal":
             return self.tree.sign(player) * node.utility
+        prune = self.prune_zero_reach
         if node.kind == "chance":
             return sum(p * self._traverse(c, player, own_reach, cf_reach * p, cfv, reach, cfr_acc)
-                       for _, c, p in node.children)
+                       for _, c, p in node.children if not (prune and p == 0))
         strat = self.current[node.infoset]
         if node.player != player:
-            # Unpruned: zero-probability branches are still visited (K2 pruning
-            # is checked against this).
             return sum(strat[a] * self._traverse(c, player, own_reach, cf_reach * strat[a], cfv, reach, cfr_acc)
-                       for a, c, _ in node.children)
+                       for a, c, _ in node.children if not (prune and strat[a] == 0))
         values = {a: self._traverse(c, player, own_reach * strat[a], cf_reach, cfv, reach, cfr_acc)
                   for a, c, _ in node.children}
         node_value = sum(strat[a] * values[a] for a in values)
@@ -150,6 +159,11 @@ class ReferencePCFRPlus:
                     state.strategy_sum[key][a] += t * t * reach[key] * strat[a]
                 played[key] = dict(strat)
                 self.current[key] = self._predicted(key)
+            for key, owner in self.tree.owner.items():  # pruned: zero cf reach, so r = 0
+                if owner == player and key not in pcfv:
+                    played[key] = dict(self.current[key])
+                    state.last_instant_regret[key] = dict.fromkeys(state.last_instant_regret[key], 0.0)
+                    self.current[key] = self._predicted(key)
             cfv.update(pcfv)
         for key in self.tree.actions:  # unreachable infosets keep their strategy
             played.setdefault(key, dict(self.current[key]))

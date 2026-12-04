@@ -12,12 +12,13 @@ import pytest
 from fow_chess.cfr.exploitability import nash_gap
 from fow_chess.cfr.reference_pcfr import GameTree, ReferencePCFRPlus
 from test_cfr_kuhn import KuhnRoot
+from test_reference_pcfr import Worlds
 
 fow_rust = pytest.importorskip("fow_rust")
 
 
 def load(tree: GameTree):
-    """Load a tree whose root is a uniform chance node as EqEngine roots."""
+    """Load a tree whose root is a chance node as EqEngine roots (weights: ``root_weights``)."""
     eng = fow_rust.EqEngine([0] * 624, 0)
     iset_id = {key: i for i, key in enumerate(tree.actions)}
     action_id: dict = {}
@@ -32,9 +33,13 @@ def load(tree: GameTree):
         return nid
 
     root = tree.nodes[0]
-    assert root.kind == "chance" and len({p for _, _, p in root.children}) == 1
+    assert root.kind == "chance"
     roots = [add(c) for _, c, _ in root.children]
     return eng, roots, iset_id, action_id
+
+
+def root_weights(tree: GameTree):
+    return [p for _, _, p in tree.nodes[0].children]
 
 
 def current_profile(eng, tree, iset_id, action_id):
@@ -90,3 +95,30 @@ def test_legacy_full_cfv_pass_converges(kuhn, mode):
         else:
             eng.equilibrium_pass_with(roots, True, True)
     assert nash_gap(kuhn, current_profile(eng, kuhn, iset_id, action_id)) < 0.05
+
+
+def stats(eng, tree, iset_id, action_id):
+    return {
+        (key, a): (eng.regret_get(iset_id[key], action_id[a]), eng.last_regret_get(iset_id[key], action_id[a]))
+        for key, acts in tree.actions.items() for a in acts
+    }
+
+
+@pytest.mark.parametrize("game", [KuhnRoot, Worlds])  # Worlds leaves whole infosets unreached
+def test_zero_reach_pruning_matches_unpruned_and_reference(game):
+    tree = GameTree(game())
+    full, roots, iset_id, action_id = load(tree)
+    pruned, roots_p, _, _ = load(tree)
+    ref = ReferencePCFRPlus(tree, prune_zero_reach=True)
+    weights = root_weights(tree)
+    for _ in range(300):
+        full.equilibrium_pass_cf(roots, True, weights)
+        pruned.equilibrium_pass_cf(roots_p, True, weights, prune_zero_reach=True)
+        ref.solve_iteration()
+        assert stats(full, tree, iset_id, action_id) == stats(pruned, tree, iset_id, action_id)
+        rust = current_profile(pruned, tree, iset_id, action_id)
+        for key, strat in rust.items():
+            for a, p in strat.items():
+                assert p == pytest.approx(ref.current[key][a], abs=1e-12)
+    visited = full.scope_stats()["infoset_visits"], pruned.scope_stats()["infoset_visits"]
+    assert visited[1] < visited[0]
