@@ -19,6 +19,23 @@ from fow_chess.selfplay import PerspectiveView
 from bots.misty.king_safe_prune import GUARD_POLICIES, PATCH_ID, install as install_king_safe_prune
 
 
+def require_native():
+    """Under FOW_REQUIRE_RUST, fail instead of silently using Python fallbacks.
+
+    ``rust_health.require`` checks only the free functions; the live search
+    path also falls back when the resident belief or tree classes are absent.
+    """
+    from fow_chess import rust_health
+
+    rust_health.require()
+    if os.environ.get("FOW_REQUIRE_RUST"):
+        import fow_rust
+
+        missing = [n for n in ("PEnumState", "EqEngine") if not hasattr(fow_rust, n)]
+        if missing:
+            raise RuntimeError(f"FOW_REQUIRE_RUST set but fow_rust lacks {missing}")
+
+
 def misty_observation(view, previous, side, opponent_moved, last_move):
     pieces = {
         square: chess.Piece.from_symbol(symbol)
@@ -68,6 +85,7 @@ def main():
     parser.add_argument("--value-checkpoint", type=Path)
     parser.add_argument("--value-weight", type=float, default=0.5)
     args = parser.parse_args()
+    require_native()
     if args.value_checkpoint and not 0 < args.value_weight <= 1:
         parser.error("The learned value weight must be in (0, 1]")
     if sys.stdin.readline().strip() != "fow":
