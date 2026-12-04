@@ -34,11 +34,16 @@ def play(task):
     out, players, pair, seed, first_is_white, base, increment, max_plies = task
     a, b = players
     white, black = (a, b) if first_is_white else (b, a)
-    replay = run_match(argv(white, seed), argv(black, seed), base, increment,
-                       f"pair{pair}-{'a' if first_is_white else 'b'}-white",
-                       white["label"], black["label"], max_plies)
     path = Path(out) / f"pair{pair:03d}-{'a' if first_is_white else 'b'}white.json"
-    path.write_text(json.dumps(replay) + "\n")
+    if path.exists():  # --resume: a finished game is kept, not replayed
+        replay = json.loads(path.read_text())
+    else:
+        replay = run_match(argv(white, seed), argv(black, seed), base, increment,
+                           f"pair{pair}-{'a' if first_is_white else 'b'}-white",
+                           white["label"], black["label"], max_plies)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(replay) + "\n")
+        tmp.replace(path)
     w, bl = POINTS.get(replay["result"], (math.nan, math.nan))
     return {"pair": pair, "seed": seed, "first_is_white": first_is_white, "result": replay["result"],
             "reason": replay["reason"], "plies": len(replay["frames"]) - 1,
@@ -79,16 +84,18 @@ def main() -> int:
     ap.add_argument("--increment", type=float, default=2.0)
     ap.add_argument("--max-plies", type=int, default=1000)
     ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--resume", action="store_true",
+                    help="continue in an existing output with the same roster and settings")
     args = ap.parse_args()
 
     players = json.loads(args.roster.read_text())["players"]
     if len(players) != 2 or any(p.get("type") != "command" for p in players):
         print("ERROR: the roster needs exactly two command players", file=sys.stderr)
         return 2
-    if args.output.exists():
-        print(f"ERROR: {args.output} exists; choose a new output", file=sys.stderr)
+    if args.output.exists() and not args.resume:
+        print(f"ERROR: {args.output} exists; choose a new output or --resume", file=sys.stderr)
         return 2
-    args.output.mkdir(parents=True)
+    args.output.mkdir(parents=True, exist_ok=True)
     tasks = [(str(args.output), players, i, args.seed + i, first_white,
               args.base_time, args.increment, args.max_plies)
              for i in range(args.pairs) for first_white in (True, False)]

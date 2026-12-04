@@ -59,7 +59,7 @@ Line numbers refer to tag `misty-baseline-5ba2c31-local`.
 - **The search budget is respected; the move is not.** The search loop stays at 0.5 s (p99 504 ms). Each `pick_move` spends a further median 1.7 s (p90 2.8 s, max 5.2 s) **outside the budget**.
   - A cProfile of one decision attributes almost all of that to the post-search commit guards, `_commit_material_check` and `_catastrophe_prune` (`engine_v2.py:686, 836`). They are pure-Python SEE/material scans over every sampled world and candidate move.
   - Obscuro has no such guards. Jesus's J4 proposes disabling vetoes in `obscuro-repro`.
-- **Belief collapse:** one belief ran empty (`game-0009`, White, own move at ply 51). The cap had dropped the true world, and a later own move fitted no remaining one. Live play switches to the fallback bot in this case.
+- **Belief collapse:** one belief ran empty (`game-0009`, White, own move at ply 51). The cap had dropped the true world, and a later own move fitted no remaining one. Live play switches to the fallback bot only when `arena.py` gets `--fallback-checkpoint`; otherwise the bot exits and forfeits (see the M5 smoke).
 - **Peak memory:** 811 MB RSS for the engine process.
 
 ## Akshat (K1–K4)
@@ -124,6 +124,16 @@ Decisions at ply ≤ 14 use v1.6's iterative gadget, which the toggle does not r
 | cf_pruned | 3,040 | 5,305 | 282 | 206 |
 
 The extra iterations do not come from a faster pass: per-pass cost is higher than legacy's sampled pass. Under hard KLUSS fewer iterations expand (see the starvation row), which leaves time for passes. Strength is not measured; use `experiments/obscuro/match.py` with `rosters/eq-pass-ablation.json`.
+
+### Match harness smoke (M5)
+
+- **Runner:** `experiments/obscuro/match.py` plays colour pairs under `referee.run_match` and resumes with `--resume`. It is torch-free; `experiments/evaluate.py` needs torch.
+- **Smoke run** `out/obscuro/match/e-smoke-v1.6-mirror-p10-s1`: v1.6 vs v1.6, 0.5 s, cap 500k, 180 s + 2 s, 10 pairs.
+  - The first player scored 0.45 (7 W, 4 D, 9 L), 95% interval 0.27–0.63, which includes 0.5.
+  - The pair-score SD of 0.28 implies about 124 pairs for ±0.05.
+- **Caveat: belief collapse forfeits without a fallback.** In 1 of the 20 games a capped belief became empty after the bot's own move ("P became empty", ply 65), and the bot exited.
+  - `arena.py` switches to a fallback only with `--fallback-checkpoint`, a torch policy. The rosters here don't pass one.
+  - Earlier notes in this doc saying that live play "falls back" assumed that flag.
 
 ## Jesus (J1–J4)
 
