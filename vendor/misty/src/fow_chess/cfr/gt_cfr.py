@@ -1268,8 +1268,27 @@ def _decode_mk(key: int) -> chess.Move:
     return chess.Move(key & 0x3F, (key >> 6) & 0x3F, promotion=((key >> 12) & 0x7) or None)
 
 
+def _eq_toggles() -> tuple[str, bool]:
+    """Obscuro-parity solver toggles (docs/obscuro_parity.md), default off.
+
+    ``FOW_EQ_PASS``: ``legacy`` (default, existing passes), ``cf`` or
+    ``cf_pruned`` (counterfactual-reach-weighted PCFR+, ``equilibrium_pass_cf``,
+    uniform root weights; replaces the non-gadget passes only).
+    ``FOW_EQ_SEED``: ``overwrite`` (default) or ``local`` (expansion seeds
+    regrets only at an infoset not seeded before).
+    """
+    eq_pass = os.environ.get("FOW_EQ_PASS", "legacy").strip().lower() or "legacy"
+    seed = os.environ.get("FOW_EQ_SEED", "overwrite").strip().lower() or "overwrite"
+    if eq_pass not in ("legacy", "cf", "cf_pruned"):
+        raise ValueError(f"FOW_EQ_PASS={eq_pass!r}: expected legacy, cf or cf_pruned")
+    if seed not in ("overwrite", "local"):
+        raise ValueError(f"FOW_EQ_SEED={seed!r}: expected overwrite or local")
+    return eq_pass, seed == "local"
+
+
 def _rust_expand_and_seed(
-    eng, node_id: int, stockfish_eval, perspective, rules, persp_white: bool
+    eng, node_id: int, stockfish_eval, perspective, rules, persp_white: bool,
+    local_seed: bool = False,
 ) -> int:
     """Stockfish FFI batch boundary (design option A): the Rust tree expands a
     node, Python evaluates the new leaves (mirroring expand_leaf's child-eval:
@@ -1299,7 +1318,10 @@ def _rust_expand_and_seed(
             values.append(
                 rules.material_leaf_eval(rules.board_from_fen(eng.node_fen(cid)), perspective)
             )
-    eng.seed_expansion(node_id, values, persp_white)
+    if local_seed:
+        eng.seed_expansion(node_id, values, persp_white, local=True)
+    else:
+        eng.seed_expansion(node_id, values, persp_white)
     return len(children)
 
 
@@ -1721,6 +1743,7 @@ def solve_multiroot_rust_tree(
     # the full_cfv_backprop (gadget) regime; external sampling is untouched.
     _merged_eq = full_cfv_backprop and os.environ.get(
         "FOW_EQ_MERGED", "").strip().lower() in ("1", "true", "yes", "on")
+    _eq_pass, _local_seed = _eq_toggles()
 
     # Phase 2a: root_carryover_ids, when provided, gives a per-root
     # carryover hint. None means "add fresh via add_root_from_fen"; int
@@ -1766,7 +1789,7 @@ def solve_multiroot_rust_tree(
         sz = 1
         if not eng.node_is_terminal(rid):
             _t0 = time.monotonic_ns()
-            sz += _rust_expand_and_seed(eng, rid, stockfish_eval, perspective, rules, persp_white)
+            sz += _rust_expand_and_seed(eng, rid, stockfish_eval, perspective, rules, persp_white, _local_seed)
             expand_ns += time.monotonic_ns() - _t0
             expansions_done += 1
         root_sizes.append(sz)
@@ -1929,6 +1952,10 @@ def solve_multiroot_rust_tree(
                     if _gadget_mm_switch and _gadget.is_safe():
                         _gadget_weights = _gadget.maxmargin_weights(_v_opp)
                 eng.equilibrium_pass_weighted(root_ids, persp_white, _gadget_weights)
+        elif _eq_pass != "legacy":
+            # Roots are uniform draws from the belief: equal chance weights.
+            eng.equilibrium_pass_cf(root_ids, persp_white, [1.0 / len(root_ids)] * len(root_ids),
+                                    prune_zero_reach=_eq_pass == "cf_pruned")
         elif _merged_eq:
             # Merged single-walk full-CFV (both players' regrets in one pass).
             eng.equilibrium_pass_merged(root_ids, persp_white)
@@ -2026,7 +2053,7 @@ def solve_multiroot_rust_tree(
             select_ns += time.monotonic_ns() - _t0
             if leaf is not None:
                 _t0 = time.monotonic_ns()
-                added = _rust_expand_and_seed(eng, leaf, stockfish_eval, perspective, rules, persp_white)
+                added = _rust_expand_and_seed(eng, leaf, stockfish_eval, perspective, rules, persp_white, _local_seed)
                 expand_ns += time.monotonic_ns() - _t0
                 expansions_done += 1
                 root_sizes[best_i] += added

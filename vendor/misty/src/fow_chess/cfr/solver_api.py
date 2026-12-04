@@ -46,3 +46,25 @@ class IterationResult:
     iteration: int
     elapsed_s: float
     gadget: dict = field(default_factory=dict)
+
+
+def eq_iteration_result(eng, elapsed_s: float = 0.0) -> IterationResult:
+    """``IterationResult`` of the Rust ``EqEngine``'s last ``equilibrium_pass_cf``.
+
+    Infoset keys are EqEngine infoset ids and actions are its action keys.
+    ``last_iterate``, ``cfv``, ``reach`` and ``cf_reach`` cover the infosets a
+    player acted at in that pass; ``average`` is the t^2-weighted PCFR+
+    average over cf passes. ``value`` is not tracked by the Rust pass (NaN).
+    """
+    last_iterate, cfv, reach, cf_reach, average = {}, {}, {}, {}, {}
+    for iset, (cf_r, own_r, acts) in eng.cf_pass_result().items():
+        keys = sorted(acts)
+        last_iterate[iset] = {k: acts[k][1] for k in keys}
+        cfv[iset] = {k: acts[k][0] for k in keys}
+        reach[iset] = own_r
+        cf_reach[iset] = cf_r
+        average[iset] = dict(zip(keys, eng.average_strategy(iset, keys)))
+    return IterationResult(
+        last_iterate=last_iterate, average=average, value=float("nan"), cfv=cfv,
+        reach=reach, cf_reach=cf_reach, iteration=eng.cf_iteration(), elapsed_s=elapsed_s,
+    )

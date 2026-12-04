@@ -2206,6 +2206,16 @@ struct ActionStats {
     /// Regret accumulated by the current `equilibrium_pass_cf` pass, applied
     /// once per infoset at the end of the pass (0 otherwise).
     pending: f64,
+    /// Counterfactual value (cf-reach weighted) accumulated by the current
+    /// `equilibrium_pass_cf` pass; moved to `last_cfv` when the pass commits.
+    cfv_acc: f64,
+    last_cfv: f64,
+    /// Probability the acting player played this action in its last cf pass
+    /// (`last_strategy` is later overwritten by the other traverser's pass).
+    played: f64,
+    /// PCFR+ average-strategy numerator: sum over cf passes t of
+    /// t^2 * own reach * played probability (diagnostic only).
+    strategy_sum: f64,
 }
 
 /// Per-infoset CFR state — one map of per-action stats, mirroring the six
@@ -2220,6 +2230,15 @@ struct EqInfoset {
     owner_white: Option<bool>,
     /// Holds `pending` regret in the current `equilibrium_pass_cf` pass.
     touched: bool,
+    /// cf-pass diagnostics: summed opponent-and-chance reach over the
+    /// infoset's nodes this pass, the acting player's own reach, and the cf
+    /// pass number (`EqEngine::cf_iter`) they were committed at.
+    cf_reach_acc: f64,
+    last_cf_reach: f64,
+    own_reach: f64,
+    stamp: u64,
+    /// Regret was seeded at expansion (`seed_expansion`).
+    seeded: bool,
 }
 
 #[pyclass]
@@ -2240,6 +2259,8 @@ pub struct EqEngine {
     /// iter via set_kluss_keep_from before select_leaf. None = no filter (default
     /// behavior). Mirrors gt_cfr.py:1061's per-iter keep_ids dance.
     kluss_keep: Option<FxHashSet<u32>>,
+    /// Number of `equilibrium_pass_cf` calls since the infosets were last cleared.
+    cf_iter: u64,
     /// Lever 3 (efficiency campaign): cached KLUSS BFS state so
     /// set_kluss_keep_from can incrementally update when the source infoset is
     /// unchanged and the tree has only grown. The full-BFS path stays as the
@@ -2500,6 +2521,7 @@ fn eq_traverse_cf(
     traverser_white: bool,
     perspective_white: bool,
     cf_reach: f64,
+    own_reach: f64,
     prune_zero_reach: bool,
 ) -> f64 {
     let nid = node_id as usize;
@@ -2522,7 +2544,8 @@ fn eq_traverse_cf(
         for i in 0..n {
             action_values[i] = eq_traverse_cf(
                 nodes, infosets, touched, nodes[nid].child_nodes[i],
-                traverser_white, perspective_white, cf_reach, prune_zero_reach,
+                traverser_white, perspective_white, cf_reach, own_reach * strategy[i],
+                prune_zero_reach,
             );
         }
         let mut node_value = 0.0f64;
@@ -2534,11 +2557,15 @@ fn eq_traverse_cf(
             im.touched = true;
             touched.push(iset);
         }
+        im.cf_reach_acc += cf_reach;
+        im.own_reach = own_reach;
         for i in 0..n {
             let k = keys[i];
             let av = action_values[i];
             let stats = im.actions.entry(k).or_default();
             stats.pending += cf_reach * (av - node_value);
+            stats.cfv_acc += cf_reach * av;
+            stats.played = strategy[i];
             stats.last_strategy = strategy[i];
             stats.visit_count += 1;
             stats.value_sum += av;
@@ -2555,7 +2582,8 @@ fn eq_traverse_cf(
             }
             let child_value = eq_traverse_cf(
                 nodes, infosets, touched, nodes[nid].child_nodes[i],
-                traverser_white, perspective_white, cf_reach * strategy[i], prune_zero_reach,
+                traverser_white, perspective_white, cf_reach * strategy[i], own_reach,
+                prune_zero_reach,
             );
             node_value += strategy[i] * child_value;
         }
@@ -2683,6 +2711,7 @@ impl EqEngine {
             // Placeholder until seed_select_rng; same stream as the eq rng.
             sel_rng: Mt19937::from_state(&words, index),
             kluss_keep: None,
+            cf_iter: 0,
             kluss_dist: None,
             kluss_by_white: FxHashMap::default(),
             kluss_by_black: FxHashMap::default(),
@@ -2727,6 +2756,7 @@ impl EqEngine {
     fn reset_tree(&mut self, words: Vec<u32>, index: usize) {
         self.nodes.clear();
         self.infosets.clear();
+        self.cf_iter = 0;
         self.infoset_intern.clear();
         self.rng = Mt19937::from_state(&words, index);
         self.kluss_keep = None;
@@ -3289,11 +3319,16 @@ impl EqEngine {
     /// regret to all-weight-on-the-best-child (smart-regret init), mirroring
     /// expand_leaf: best = argmax leaf_value if the parent's to_move == perspective
     /// else argmin (first on ties).
+    /// `local=true` (App. C local initialisation, opt-in): seed regrets only at
+    /// an infoset that has not been seeded before, so expanding a second node
+    /// of an existing infoset does not overwrite the solver's regrets there.
+    #[pyo3(signature = (parent_id, values, perspective_white, local=false))]
     fn seed_expansion(
         &mut self,
         parent_id: u32,
         values: Vec<f64>,
         perspective_white: bool,
+        local: bool,
     ) -> PyResult<()> {
         let (infoset, keys, children, to_move_white) = {
             let p = self.nodes.get(parent_id as usize).ok_or_else(|| {
@@ -3325,6 +3360,10 @@ impl EqEngine {
             }
         }
         let iset = &mut self.infosets[infoset as usize];
+        if local && iset.seeded {
+            return Ok(());
+        }
+        iset.seeded = true;
         for (i, &k) in keys.iter().enumerate() {
             iset.actions.entry(k).or_default().regret = if i == best_i { 1.0 } else { 0.0 };
         }
@@ -3572,6 +3611,9 @@ impl EqEngine {
             )));
         }
         let mut touched: Vec<u32> = Vec::new();
+        self.cf_iter += 1;
+        let t = self.cf_iter;
+        let t2 = (t as f64) * (t as f64);
         for &traverser in &[perspective_white, !perspective_white] {
             for (&r, &w) in root_ids.iter().zip(root_weights.iter()) {
                 if prune_zero_reach && w == 0.0 {
@@ -3579,18 +3621,25 @@ impl EqEngine {
                 }
                 eq_traverse_cf(
                     &self.nodes, &mut self.infosets, &mut touched,
-                    r, traverser, perspective_white, w, prune_zero_reach,
+                    r, traverser, perspective_white, w, 1.0, prune_zero_reach,
                 );
             }
             // Every action of a touched infoset is updated: one not seen at any
             // node visited this pass has zero counterfactual reach, so r = 0.
             for &iset in &touched {
                 let is = &mut self.infosets[iset as usize];
+                is.last_cf_reach = is.cf_reach_acc;
+                is.cf_reach_acc = 0.0;
+                is.stamp = t;
+                let own = is.own_reach;
                 for stats in is.actions.values_mut() {
                     let r = stats.pending;
                     stats.regret = (stats.regret + r).max(0.0);
                     stats.last_regret = r;
                     stats.pending = 0.0;
+                    stats.last_cfv = stats.cfv_acc;
+                    stats.cfv_acc = 0.0;
+                    stats.strategy_sum += t2 * own * stats.played;
                 }
             }
             if prune_zero_reach {
@@ -3745,6 +3794,50 @@ impl EqEngine {
         d.set_item("kluss_keep", self.kluss_keep.as_ref().map_or(0, |k| k.len()))?;
         d.set_item("infoset_visits", visits)?;
         Ok(d)
+    }
+
+    /// Diagnostics of the last `equilibrium_pass_cf` (K1.5 IterationResult):
+    /// for every infoset a player acted at in that pass,
+    /// `iset -> (cf_reach, own_reach, {action_key: (cfv, played_prob)})`.
+    /// Units as `cfr/solver_api.py`; values are the acting player's POV.
+    fn cf_pass_result<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let d = pyo3::types::PyDict::new(py);
+        if self.cf_iter == 0 {
+            return Ok(d);
+        }
+        for (i, is) in self.infosets.iter().enumerate() {
+            if is.stamp != self.cf_iter {
+                continue;
+            }
+            let acts = pyo3::types::PyDict::new(py);
+            for (k, st) in is.actions.iter() {
+                acts.set_item(*k, (st.last_cfv, st.played))?;
+            }
+            d.set_item(i as u32, (is.last_cf_reach, is.own_reach, acts))?;
+        }
+        Ok(d)
+    }
+
+    /// Number of `equilibrium_pass_cf` calls on the current infosets.
+    fn cf_iteration(&self) -> u64 {
+        self.cf_iter
+    }
+
+
+    /// PCFR+ average strategy (t^2-weighted) over `keys` at `iset`, from cf
+    /// passes only; uniform if the infoset has no mass yet.
+    fn average_strategy(&self, iset: u32, keys: Vec<u32>) -> Vec<f64> {
+        let is = &self.infosets[iset as usize];
+        let w: Vec<f64> = keys
+            .iter()
+            .map(|k| is.actions.get(k).map_or(0.0, |s| s.strategy_sum))
+            .collect();
+        let total: f64 = w.iter().sum();
+        if total > 0.0 {
+            w.iter().map(|x| x / total).collect()
+        } else {
+            vec![1.0 / keys.len() as f64; keys.len()]
+        }
     }
 
     fn tree_kluss_sizes(&self) -> (usize, usize) {

@@ -122,3 +122,54 @@ def test_zero_reach_pruning_matches_unpruned_and_reference(game):
                 assert p == pytest.approx(ref.current[key][a], abs=1e-12)
     visited = full.scope_stats()["infoset_visits"], pruned.scope_stats()["infoset_visits"]
     assert visited[1] < visited[0]
+
+
+# -- K1.5: IterationResult from the Rust pass ---------------------------------
+
+
+@pytest.mark.parametrize("game", [KuhnRoot, Worlds])
+def test_cf_pass_result_matches_reference(game):
+    from fow_chess.cfr.solver_api import eq_iteration_result
+
+    tree = GameTree(game())
+    eng, roots, iset_id, action_id = load(tree)
+    ref = ReferencePCFRPlus(tree)
+    for _ in range(60):
+        eng.equilibrium_pass_cf(roots, True, root_weights(tree))
+        want = ref.solve_iteration()
+        got = eq_iteration_result(eng)
+        assert got.iteration == want.iteration
+        assert set(got.cfv) == {iset_id[k] for k in want.cfv}
+        for key, vals in want.cfv.items():
+            i = iset_id[key]
+            assert got.cf_reach[i] == pytest.approx(want.cf_reach[key], abs=1e-12)
+            assert got.reach[i] == pytest.approx(want.reach[key], abs=1e-12)
+            for a, v in vals.items():
+                assert got.cfv[i][action_id[a]] == pytest.approx(v, abs=1e-12)
+                assert got.last_iterate[i][action_id[a]] == pytest.approx(want.last_iterate[key][a], abs=1e-12)
+                assert got.average[i][action_id[a]] == pytest.approx(want.average[key][a], abs=1e-12)
+
+
+def test_rust_average_strategy_converges(kuhn):
+    from fow_chess.cfr.solver_api import eq_iteration_result
+
+    eng, roots, iset_id, action_id = load(kuhn)
+    for _ in range(2000):
+        eng.equilibrium_pass_cf(roots, True, root_weights(kuhn))
+    avg = eq_iteration_result(eng).average
+    profile = {key: {a: avg[iset_id[key]][action_id[a]] for a in acts} for key, acts in kuhn.actions.items()}
+    assert nash_gap(kuhn, profile) < 1e-3
+
+
+# -- local regret initialisation at expansion ---------------------------------
+
+
+@pytest.mark.parametrize("local, expected", [(False, [0.0, 1.0]), (True, [1.0, 0.0])])
+def test_seed_expansion_local_keeps_existing_infoset_seed(local, expected):
+    eng = fow_rust.EqEngine([0] * 624, 0)
+    parents = [eng.add_node(True, False, 0.0, 0.0, 0) for _ in range(2)]  # one shared infoset
+    for p in parents:
+        eng.link_children(p, [10, 11], [eng.add_node(False, False, 0.0, 0.0, 1) for _ in range(2)])
+    eng.seed_expansion(parents[0], [1.0, -1.0], True, local=local)  # best: key 10
+    eng.seed_expansion(parents[1], [-1.0, 1.0], True, local=local)  # best: key 11
+    assert [eng.regret_get(0, 10), eng.regret_get(0, 11)] == expected
