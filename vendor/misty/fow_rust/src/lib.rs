@@ -2261,6 +2261,12 @@ pub struct EqEngine {
     kluss_keep: Option<FxHashSet<u32>>,
     /// Number of `equilibrium_pass_cf` calls since the infosets were last cleared.
     cf_iter: u64,
+    /// Stable node ids (M2 storage): `node_stable[i]` is dense node i's id,
+    /// assigned lazily in creation order (`sync_stable`) and never reused.
+    /// `generation` counts tree resets and `retain_and_remap` calls.
+    node_stable: Vec<u64>,
+    next_stable: u64,
+    generation: u64,
     /// Lever 3 (efficiency campaign): cached KLUSS BFS state so
     /// set_kluss_keep_from can incrementally update when the source infoset is
     /// unchanged and the tree has only grown. The full-BFS path stays as the
@@ -2696,6 +2702,16 @@ fn eq_eval(nodes: &[EqNode], infosets: &[EqInfoset], node_id: u32, perspective_w
     value
 }
 
+impl EqEngine {
+    /// Assign stable ids to nodes created since the last call (creation order).
+    fn sync_stable(&mut self) {
+        while self.node_stable.len() < self.nodes.len() {
+            self.node_stable.push(self.next_stable);
+            self.next_stable += 1;
+        }
+    }
+}
+
 #[pymethods]
 impl EqEngine {
     /// Construct from a CPython `random.Random.getstate()` snapshot: `words` =
@@ -2712,6 +2728,9 @@ impl EqEngine {
             sel_rng: Mt19937::from_state(&words, index),
             kluss_keep: None,
             cf_iter: 0,
+            node_stable: Vec::new(),
+            next_stable: 0,
+            generation: 0,
             kluss_dist: None,
             kluss_by_white: FxHashMap::default(),
             kluss_by_black: FxHashMap::default(),
@@ -2757,6 +2776,8 @@ impl EqEngine {
         self.nodes.clear();
         self.infosets.clear();
         self.cf_iter = 0;
+        self.node_stable.clear();
+        self.generation += 1;
         self.infoset_intern.clear();
         self.rng = Mt19937::from_state(&words, index);
         self.kluss_keep = None;
@@ -2785,6 +2806,8 @@ impl EqEngine {
     /// differ (warm-started instead of zero), which is the whole point.
     fn reset_tree_keep_infosets(&mut self, words: Vec<u32>, index: usize) {
         self.nodes.clear();
+        self.node_stable.clear();
+        self.generation += 1;
         // infosets + infoset_intern: KEPT (the whole point).
         self.rng = Mt19937::from_state(&words, index);
         self.kluss_keep = None;
@@ -3823,6 +3846,217 @@ impl EqEngine {
         self.cf_iter
     }
 
+    // ---- M2 storage: stable ids, retain/remap, snapshots (Obscuro parity) ----
+
+    /// Tree generation: +1 on every reset and every `retain_and_remap`.
+    fn tree_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Stable ids of dense node ids.
+    fn stable_ids(&mut self, ids: Vec<u32>) -> PyResult<Vec<u64>> {
+        self.sync_stable();
+        ids.iter()
+            .map(|&i| {
+                self.node_stable.get(i as usize).copied().ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!("stable_ids: no node {i}"))
+                })
+            })
+            .collect()
+    }
+
+    /// Dense ids of stable ids (None = not in the current tree).
+    fn dense_ids(&mut self, stable: Vec<u64>) -> Vec<Option<u32>> {
+        self.sync_stable();
+        let index: FxHashMap<u64, u32> =
+            self.node_stable.iter().enumerate().map(|(i, &s)| (s, i as u32)).collect();
+        stable.iter().map(|s| index.get(s).copied()).collect()
+    }
+
+    /// Keep only the nodes in `keep` (stable ids) and compact the arena.
+    ///
+    /// Every kept node keeps either all of its children or none; with none it
+    /// becomes a leaf that keeps its `leaf_value`. A partial child set raises
+    /// ValueError, since dropping some actions would change the game. Infosets
+    /// no kept node uses are dropped. `reset_regrets=true` zeroes all solver
+    /// state (regret, prediction, average, cf diagnostics, seed flag, cf pass
+    /// count) and keeps the PUCT statistics and `last_strategy`.
+    ///
+    /// Returns `(root stable ids, [(old dense, new dense)], [(old infoset, new
+    /// infoset)])`; roots are kept nodes without a kept parent, in stable-id
+    /// order. Stable ids of kept nodes are unchanged.
+    #[pyo3(signature = (keep, reset_regrets=true))]
+    fn retain_and_remap(
+        &mut self,
+        keep: Vec<u64>,
+        reset_regrets: bool,
+    ) -> PyResult<(Vec<u64>, Vec<(u32, u32)>, Vec<(u32, u32)>)> {
+        self.sync_stable();
+        let index: FxHashMap<u64, u32> =
+            self.node_stable.iter().enumerate().map(|(i, &s)| (s, i as u32)).collect();
+        let mut kept = vec![false; self.nodes.len()];
+        for s in &keep {
+            let &i = index.get(s).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!("retain_and_remap: unknown stable id {s}"))
+            })?;
+            kept[i as usize] = true;
+        }
+        let mut has_kept_parent = vec![false; self.nodes.len()];
+        for (i, n) in self.nodes.iter().enumerate() {
+            if !kept[i] {
+                continue;
+            }
+            let k = n.child_nodes.iter().filter(|&&c| kept[c as usize]).count();
+            if k != 0 && k != n.child_nodes.len() {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "retain_and_remap: node {} keeps {k} of {} children",
+                    self.node_stable[i],
+                    n.child_nodes.len()
+                )));
+            }
+            if k != 0 {
+                for &c in &n.child_nodes {
+                    has_kept_parent[c as usize] = true;
+                }
+            }
+        }
+        let mut node_map: Vec<Option<u32>> = vec![None; self.nodes.len()];
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for i in 0..self.nodes.len() {
+            if kept[i] {
+                node_map[i] = Some(pairs.len() as u32);
+                pairs.push((i as u32, pairs.len() as u32));
+            }
+        }
+        let mut iset_map: Vec<Option<u32>> = vec![None; self.infosets.len()];
+        for i in 0..self.nodes.len() {
+            if kept[i] {
+                iset_map[self.nodes[i].infoset as usize] = Some(0);
+            }
+        }
+        let mut iset_pairs: Vec<(u32, u32)> = Vec::new();
+        for (old, slot) in iset_map.iter_mut().enumerate() {
+            if slot.is_some() {
+                *slot = Some(iset_pairs.len() as u32);
+                iset_pairs.push((old as u32, iset_pairs.len() as u32));
+            }
+        }
+        let mut roots: Vec<u64> = (0..self.nodes.len())
+            .filter(|&i| kept[i] && !has_kept_parent[i])
+            .map(|i| self.node_stable[i])
+            .collect();
+        roots.sort_unstable();
+
+        let old_nodes = std::mem::take(&mut self.nodes);
+        let mut new_stable = Vec::with_capacity(pairs.len());
+        for (i, mut n) in old_nodes.into_iter().enumerate() {
+            if !kept[i] {
+                continue;
+            }
+            n.infoset = iset_map[n.infoset as usize].unwrap();
+            if n.child_nodes.iter().all(|&c| kept[c as usize]) {
+                for c in n.child_nodes.iter_mut() {
+                    *c = node_map[*c as usize].unwrap();
+                }
+            } else {
+                n.child_nodes.clear();
+                n.child_keys.clear();
+            }
+            new_stable.push(self.node_stable[i]);
+            self.nodes.push(n);
+        }
+        self.node_stable = new_stable;
+
+        let old_isets = std::mem::take(&mut self.infosets);
+        for (old, mut is) in old_isets.into_iter().enumerate() {
+            if iset_map[old].is_none() {
+                continue;
+            }
+            if reset_regrets {
+                for st in is.actions.values_mut() {
+                    st.regret = 0.0;
+                    st.last_regret = 0.0;
+                    st.pending = 0.0;
+                    st.cfv_acc = 0.0;
+                    st.last_cfv = 0.0;
+                    st.played = 0.0;
+                    st.strategy_sum = 0.0;
+                }
+                is.cf_reach_acc = 0.0;
+                is.last_cf_reach = 0.0;
+                is.own_reach = 0.0;
+                is.stamp = 0;
+                is.seeded = false;
+            }
+            is.touched = false;
+            self.infosets.push(is);
+        }
+        if reset_regrets {
+            self.cf_iter = 0;
+        }
+        self.infoset_intern.retain(|_, v| iset_map[*v as usize].is_some());
+        for v in self.infoset_intern.values_mut() {
+            *v = iset_map[*v as usize].unwrap();
+        }
+        self.kluss_keep = None;
+        self.kluss_dist = None;
+        self.kluss_by_white.clear();
+        self.kluss_by_black.clear();
+        self.kluss_parent_of.clear();
+        for (p, n) in self.nodes.iter().enumerate() {
+            for &c in &n.child_nodes {
+                self.kluss_parent_of.insert(c, p as u32);
+            }
+        }
+        self.kluss_last_node_count = 0;
+        self.kluss_source_infoset = None;
+        self.kluss_cutoff = 0;
+        self.generation += 1;
+        Ok((roots, pairs, iset_pairs))
+    }
+
+    /// An immutable copy of the search state: generation, node count, cf pass
+    /// count, both players' current strategies per infoset
+    /// (`{iset: {action_key: prob}}`), and each root's value under them
+    /// (perspective POV). Later passes do not change a returned snapshot.
+    fn snapshot<'py>(
+        &mut self,
+        py: Python<'py>,
+        root_ids: Vec<u32>,
+        perspective_white: bool,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        self.sync_stable();
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("generation", self.generation)?;
+        d.set_item("nodes", self.nodes.len())?;
+        d.set_item("cf_iteration", self.cf_iter)?;
+        let strategies = pyo3::types::PyDict::new(py);
+        let mut seen = vec![false; self.infosets.len()];
+        for n in &self.nodes {
+            if n.is_terminal || n.child_nodes.is_empty() || seen[n.infoset as usize] {
+                continue;
+            }
+            seen[n.infoset as usize] = true;
+            let probs = eq_current_strategy(&self.infosets[n.infoset as usize], &n.child_keys);
+            let acts = pyo3::types::PyDict::new(py);
+            for (k, p) in n.child_keys.iter().zip(probs) {
+                acts.set_item(*k, p)?;
+            }
+            strategies.set_item(n.infoset, acts)?;
+        }
+        d.set_item("strategies", strategies)?;
+        let mut roots_stable = Vec::with_capacity(root_ids.len());
+        let mut values = Vec::with_capacity(root_ids.len());
+        for &r in &root_ids {
+            roots_stable.push(*self.node_stable.get(r as usize).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!("snapshot: no node {r}"))
+            })?);
+            values.push(eq_eval(&self.nodes, &self.infosets, r, perspective_white));
+        }
+        d.set_item("root_stable_ids", roots_stable)?;
+        d.set_item("root_values", values)?;
+        Ok(d)
+    }
 
     /// PCFR+ average strategy (t^2-weighted) over `keys` at `iset`, from cf
     /// passes only; uniform if the infoset has no mass yet.
