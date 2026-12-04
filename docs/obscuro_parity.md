@@ -135,6 +135,24 @@ The extra iterations do not come from a faster pass: per-pass cost is higher tha
   - `arena.py` switches to a fallback only with `--fallback-checkpoint`, a torch policy. The rosters here don't pass one.
   - Earlier notes in this doc saying that live play "falls back" assumed that flag.
 
+### Strength: new v1.6 + `cf_pruned` vs old Misty (M5)
+
+- **Run:** `out/obscuro/match/f-cfpruned-vs-oldmisty-p50-s1000`, roster `experiments/obscuro/rosters/cf-pruned-vs-old-misty.json`.
+- **Players:**
+  - New: v1.6 with `FOW_EQ_PASS=cf_pruned`.
+  - Old: upstream Misty `db06fc7` in `../misty`, which has uncommitted telemetry-only edits.
+  - Both play through the same `arena.py` adapter and guard, at 0.5 s/move, belief cap 500k, SF19, and 180 s + 2 s.
+  - The old engine has its own Rust build, `out/external/oldmisty/site`.
+- **Result over 50 colour pairs (100 games):** new scored **0.55** (50 W, 10 D, 40 L), 95% interval **0.46–0.64**. The interval includes 0.5, so the difference is not significant. It would take about 169 pairs to resolve ±0.05.
+- **By colour:** new scored 0.66 as White and 0.44 as Black.
+- **Forfeits:** 3 games ended with an empty capped belief (new 2, old 1).
+- **Move time from the referee clocks:**
+
+  | Engine | Median s/move | Mean s/move | p95 s/move |
+  |---|---|---|---|
+  | New | 0.74 | 1.20 | 3.13 |
+  | Old | 0.76 | 1.24 | 3.21 |
+
 ## Jesus (J1–J4)
 
 To be filled by Jesus: KLUSS, persistent blueprint, gifts and gadgets, purification.
