@@ -33,6 +33,7 @@ import math
 import os
 import random
 import sys
+import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -1293,6 +1294,156 @@ def _eq_toggles() -> tuple[str, bool]:
     return eq_pass, seed == "local"
 
 
+def _k4_workers() -> int:
+    """``FOW_WORKERS``: 1 (default, sequential) or 3 (1 solver + 2 expanders)."""
+    workers = int(os.environ.get("FOW_WORKERS", "1"))
+    if workers not in (1, 3):
+        raise ValueError(f"FOW_WORKERS={workers}: expected 1 or 3")
+    return workers
+
+
+def _peer_evaluator(stockfish_eval):
+    """A second Stockfish process for the second expander, kept for reuse."""
+    peer = getattr(stockfish_eval, "_k4_peer", None)
+    if peer is None:
+        from .leaf_eval_stockfish import StockfishLeafEval
+
+        peer = StockfishLeafEval(path=stockfish_eval.path, tanh_scale_cp=stockfish_eval.tanh_scale_cp)
+        stockfish_eval._k4_peer = peer
+    return peer
+
+
+class _FifoLock:
+    """Ticket lock: waiters get the lock in arrival order, so the solver's
+    back-to-back passes cannot starve the expanders (threading.Lock is unfair)."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._next = 0
+        self._serving = 0
+
+    def __enter__(self):
+        with self._cond:
+            ticket = self._next
+            self._next += 1
+            while self._serving != ticket:
+                self._cond.wait()
+
+    def __exit__(self, *exc):
+        with self._cond:
+            self._serving += 1
+            self._cond.notify_all()
+
+
+def _concurrent_grow(eng, root_ids, root_sizes, *, evaluators, perspective, rules, persp_white,
+                     local_seed, prune, iterations, expansion_budget, expansions_done,
+                     time_budget_seconds, t_start, kluss_k, kluss_soft):
+    """K4 (Obscuro §3.4): one solver thread and one expander thread per evaluator.
+
+    Every EqEngine call holds ``lock``. The solver runs ``equilibrium_pass_cf``
+    (GIL released inside). An expander selects a leaf under the lock, queries
+    Stockfish without it, then expands and seeds under the lock in one step,
+    so a pass never sees a child without its leaf value. A leaf another
+    expander is evaluating, or one already expanded, is skipped (counted in
+    ``duplicates``). Expanders stop ``FOW_K4_REFINE_FRAC`` (default 0.1, an
+    assumption: the paper gives no value) of the budget before the deadline;
+    the solver alone uses the rest. Not deterministic; FOW_WORKERS=1 is.
+    """
+    lock = _FifoLock()
+    stop_expanding = threading.Event()
+    refine = float(os.environ.get("FOW_K4_REFINE_FRAC", "0.1"))
+    deadline = None if time_budget_seconds is None else t_start + time_budget_seconds
+    expand_until = None if deadline is None else deadline - refine * time_budget_seconds
+    weights = [1.0 / len(root_ids)] * len(root_ids)
+    inflight: set[int] = set()
+    st = {"expansions": expansions_done, "select_none": 0, "duplicates": 0,
+          "budget_spent_at": -1, "passes": 0, "eq_ns": 0, "select_ns": 0,
+          "expand_ns": 0, "kluss_ns": 0, "last_publish": None, "errors": []}
+
+    def expander(index, evaluator):
+        explore_white = index % 2 == 0
+        try:
+            while not stop_expanding.is_set():
+                if expand_until is not None and time.monotonic() >= expand_until:
+                    return
+                with lock:
+                    if st["expansions"] >= expansion_budget:
+                        return
+                    t0 = time.monotonic_ns()
+                    best_i = eng.pick_best_root(root_sizes)
+                    if kluss_k is not None:
+                        eng.set_kluss_keep_from(root_ids, kluss_k)
+                    leaf = eng.select_leaf(root_ids[best_i], explore_white)
+                    if leaf is None and kluss_k is not None and kluss_soft:
+                        eng.clear_kluss_keep()
+                        leaf = eng.select_leaf(root_ids[best_i], explore_white)
+                    st["select_ns"] += time.monotonic_ns() - t0
+                    explore_white = not explore_white
+                    if leaf is None:
+                        st["select_none"] += 1
+                    elif leaf in inflight:
+                        st["duplicates"] += 1
+                        leaf = None
+                    else:
+                        inflight.add(leaf)
+                        fen = eng.node_fen(leaf)
+                if leaf is None:
+                    continue
+                t0 = time.monotonic_ns()
+                board = rules.board_from_fen(fen)
+                child_evals = (evaluator.evaluate_children(board, perspective)
+                               if rules.is_search_valid(board) else {})
+                with lock:
+                    inflight.discard(leaf)
+                    if eng.node_children(leaf)[0] or st["expansions"] >= expansion_budget:
+                        st["duplicates"] += 1
+                        continue
+                    children = eng.expand_node(leaf, persp_white)
+                    values = []
+                    for (frm, to, promo, cid, is_term, term_val, _wk, _bk) in children:
+                        mv = rules.make_move(frm, to, promo)
+                        values.append(term_val if is_term else child_evals[mv] if mv in child_evals
+                                      else rules.material_leaf_eval(rules.board_from_fen(eng.node_fen(cid)),
+                                                                    perspective))
+                    if children:
+                        if local_seed:
+                            eng.seed_expansion(leaf, values, persp_white, local=True)
+                        else:
+                            eng.seed_expansion(leaf, values, persp_white)
+                    root_sizes[best_i] += len(children)
+                    st["expansions"] += 1
+                    if st["expansions"] == expansion_budget:
+                        st["budget_spent_at"] = st["passes"]
+                    st["expand_ns"] += time.monotonic_ns() - t0
+                    st["last_publish"] = time.monotonic()
+        except BaseException as exc:  # surfaced by the solver thread
+            st["errors"].append(exc)
+            stop_expanding.set()
+
+    threads = [threading.Thread(target=expander, args=(i, ev), daemon=True)
+               for i, ev in enumerate(evaluators)]
+    for th in threads:
+        th.start()
+    try:
+        while st["passes"] < iterations and not st["errors"]:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            if deadline is None and not any(th.is_alive() for th in threads):
+                break  # no clock: stop once the expansion budget is spent
+            with lock:
+                t0 = time.monotonic_ns()
+                eng.equilibrium_pass_cf(root_ids, persp_white, weights, prune_zero_reach=prune)
+                st["eq_ns"] += time.monotonic_ns() - t0
+            st["passes"] += 1
+    finally:
+        stop_expanding.set()
+        for th in threads:
+            th.join()
+    if st["errors"]:
+        raise st["errors"][0]
+    return st
+
+
 def _rust_expand_and_seed(
     eng, node_id: int, stockfish_eval, perspective, rules, persp_white: bool,
     local_seed: bool = False,
@@ -1914,7 +2065,23 @@ def solve_multiroot_rust_tree(
     _es_prev_top = None
     _es_stable = 0
     _es_stopped = False
-    for t in range(iterations):
+    _workers = _k4_workers()
+    _concurrent = (_workers == 3 and not _iterative_gadget and _eq_pass != "legacy"
+                   and hasattr(stockfish_eval, "path"))
+    if _concurrent:
+        _k4 = _concurrent_grow(
+            eng, root_ids, root_sizes,
+            evaluators=[stockfish_eval, _peer_evaluator(stockfish_eval)],
+            perspective=perspective, rules=rules, persp_white=persp_white,
+            local_seed=_local_seed, prune=_eq_pass == "cf_pruned", iterations=iterations,
+            expansion_budget=expansion_budget, expansions_done=expansions_done,
+            time_budget_seconds=time_budget_seconds, t_start=t_start,
+            kluss_k=kluss_k, kluss_soft=_kluss_soft)
+        iters_completed = _k4["passes"]
+        expansions_done, select_none = _k4["expansions"], _k4["select_none"]
+        budget_spent_at = _k4["budget_spent_at"]
+        eq_ns, select_ns, expand_ns = _k4["eq_ns"], _k4["select_ns"], _k4["expand_ns"]
+    for t in range(0 if _concurrent else iterations):
         elapsed = time.monotonic() - t_start
         if time_budget_seconds is not None and elapsed >= time_budget_seconds:
             break
@@ -2108,7 +2275,9 @@ def solve_multiroot_rust_tree(
     }
     total_tree_nodes = int(eng.tree_kluss_sizes()[0])
     expansion_stats = {"expansions": expansions_done, "budget": expansion_budget,
-                       "select_none": select_none, "budget_spent_at": budget_spent_at}
+                       "select_none": select_none, "budget_spent_at": budget_spent_at,
+                       "workers": 3 if _concurrent else 1,
+                       "duplicates": _k4["duplicates"] if _concurrent else 0}
 
     t_half = half_budget_reached_at if half_budget_reached_at is not None else iters_completed // 2
 

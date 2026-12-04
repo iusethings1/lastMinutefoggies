@@ -2703,6 +2703,70 @@ fn eq_eval(nodes: &[EqNode], infosets: &[EqInfoset], node_id: u32, perspective_w
 }
 
 impl EqEngine {
+    /// Body of `equilibrium_pass_cf` (see there), callable without the GIL.
+    fn cf_pass(
+        &mut self,
+        root_ids: Vec<u32>,
+        perspective_white: bool,
+        root_weights: Vec<f64>,
+        prune_zero_reach: bool,
+    ) -> PyResult<()> {
+        if root_weights.len() != root_ids.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "equilibrium_pass_cf: {} weights for {} roots",
+                root_weights.len(),
+                root_ids.len()
+            )));
+        }
+        let mut touched: Vec<u32> = Vec::new();
+        self.cf_iter += 1;
+        let t = self.cf_iter;
+        let t2 = (t as f64) * (t as f64);
+        for &traverser in &[perspective_white, !perspective_white] {
+            for (&r, &w) in root_ids.iter().zip(root_weights.iter()) {
+                if prune_zero_reach && w == 0.0 {
+                    continue;
+                }
+                eq_traverse_cf(
+                    &self.nodes, &mut self.infosets, &mut touched,
+                    r, traverser, perspective_white, w, 1.0, prune_zero_reach,
+                );
+            }
+            // Every action of a touched infoset is updated: one not seen at any
+            // node visited this pass has zero counterfactual reach, so r = 0.
+            for &iset in &touched {
+                let is = &mut self.infosets[iset as usize];
+                is.last_cf_reach = is.cf_reach_acc;
+                is.cf_reach_acc = 0.0;
+                is.stamp = t;
+                let own = is.own_reach;
+                for stats in is.actions.values_mut() {
+                    let r = stats.pending;
+                    stats.regret = (stats.regret + r).max(0.0);
+                    stats.last_regret = r;
+                    stats.pending = 0.0;
+                    stats.last_cfv = stats.cfv_acc;
+                    stats.cfv_acc = 0.0;
+                    stats.strategy_sum += t2 * own * stats.played;
+                }
+            }
+            if prune_zero_reach {
+                for is in self.infosets.iter_mut() {
+                    if is.owner_white == Some(traverser) && !is.touched {
+                        for stats in is.actions.values_mut() {
+                            stats.last_regret = 0.0;
+                        }
+                    }
+                }
+            }
+            for &iset in &touched {
+                self.infosets[iset as usize].touched = false;
+            }
+            touched.clear();
+        }
+        Ok(())
+    }
+
     /// Assign stable ids to nodes created since the last call (creation order).
     fn sync_stable(&mut self) {
         while self.node_stable.len() < self.nodes.len() {
@@ -3621,65 +3685,15 @@ impl EqEngine {
     #[pyo3(signature = (root_ids, perspective_white, root_weights, prune_zero_reach=false))]
     fn equilibrium_pass_cf(
         &mut self,
+        py: Python<'_>,
         root_ids: Vec<u32>,
         perspective_white: bool,
         root_weights: Vec<f64>,
         prune_zero_reach: bool,
     ) -> PyResult<()> {
-        if root_weights.len() != root_ids.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "equilibrium_pass_cf: {} weights for {} roots",
-                root_weights.len(),
-                root_ids.len()
-            )));
-        }
-        let mut touched: Vec<u32> = Vec::new();
-        self.cf_iter += 1;
-        let t = self.cf_iter;
-        let t2 = (t as f64) * (t as f64);
-        for &traverser in &[perspective_white, !perspective_white] {
-            for (&r, &w) in root_ids.iter().zip(root_weights.iter()) {
-                if prune_zero_reach && w == 0.0 {
-                    continue;
-                }
-                eq_traverse_cf(
-                    &self.nodes, &mut self.infosets, &mut touched,
-                    r, traverser, perspective_white, w, 1.0, prune_zero_reach,
-                );
-            }
-            // Every action of a touched infoset is updated: one not seen at any
-            // node visited this pass has zero counterfactual reach, so r = 0.
-            for &iset in &touched {
-                let is = &mut self.infosets[iset as usize];
-                is.last_cf_reach = is.cf_reach_acc;
-                is.cf_reach_acc = 0.0;
-                is.stamp = t;
-                let own = is.own_reach;
-                for stats in is.actions.values_mut() {
-                    let r = stats.pending;
-                    stats.regret = (stats.regret + r).max(0.0);
-                    stats.last_regret = r;
-                    stats.pending = 0.0;
-                    stats.last_cfv = stats.cfv_acc;
-                    stats.cfv_acc = 0.0;
-                    stats.strategy_sum += t2 * own * stats.played;
-                }
-            }
-            if prune_zero_reach {
-                for is in self.infosets.iter_mut() {
-                    if is.owner_white == Some(traverser) && !is.touched {
-                        for stats in is.actions.values_mut() {
-                            stats.last_regret = 0.0;
-                        }
-                    }
-                }
-            }
-            for &iset in &touched {
-                self.infosets[iset as usize].touched = false;
-            }
-            touched.clear();
-        }
-        Ok(())
+        // K4: the pass touches only Rust data, so other Python threads (e.g.
+        // expanders waiting on Stockfish) run while it does.
+        py.detach(|| self.cf_pass(root_ids, perspective_white, root_weights, prune_zero_reach))
     }
 
     /// Resolve-gadget per-world-weighted equilibrium pass (proper-gadget Step 1).
