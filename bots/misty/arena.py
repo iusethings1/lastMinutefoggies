@@ -76,7 +76,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", default="v1.6", choices=PROFILES)
     parser.add_argument("--budget", type=float, required=True)
-    parser.add_argument("--belief-cap", type=int, required=True)
+    parser.add_argument(
+        "--belief-cap", required=True,
+        type=lambda v: None if v == "exact" else int(v),
+        help="maximum belief size, or 'exact' to never truncate the belief",
+    )
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--telemetry")
     parser.add_argument("--guard-policy", choices=GUARD_POLICIES, default=PATCH_ID)

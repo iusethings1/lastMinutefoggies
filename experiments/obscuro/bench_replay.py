@@ -103,7 +103,7 @@ def replay_game(path: Path, perspective: chess.Color, args, profile) -> list[dic
                     "ply": ply,
                     "phase": phase(ply),
                     "belief_size": engine.enumerator.size,
-                    "belief_status": "downsampled" if engine.enumerator.downsample_count else "exact",
+                    "belief_status": engine.enumerator.status,
                     "belief_update_ms": round(belief_ms, 2),
                     "pick_ms": round(pick_ms, 2),
                     "search_loop_ms": round(sol.elapsed_seconds * 1000, 2) if sol else None,

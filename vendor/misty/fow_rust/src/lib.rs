@@ -4541,6 +4541,14 @@ impl PEnumState {
             .collect()
     }
 
+    /// Index of `fen` in P, or None. Compares packed positions, so it needs no
+    /// FEN decoding of P. Linear (parallel) scan: P is sorted after updates but
+    /// not after `downsample`, so a binary search would be wrong there.
+    fn index_of(&self, fen: &str) -> PyResult<Option<usize>> {
+        let target = pack(&parse_fen_lenient(fen)?);
+        Ok(self.positions.par_iter().position_first(|p| *p == target))
+    }
+
     /// Snapshot all positions (escape hatch for invariants/debug; avoid on the
     /// hot path — defeats the point of keeping P in Rust).
     fn all_positions(&self) -> Vec<String> {

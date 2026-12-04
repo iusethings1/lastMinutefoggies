@@ -18,7 +18,7 @@ state. Hence: test harness comes first (tests/test_p_enum_*.py);
 implementation is driven against it.
 """
 
-from .enumerator import PEnumerator
+from .enumerator import BeliefResourceExhausted, PEnumerator
 from .fen import belief_fen
 from .invariants import (
     assert_all_consistent_with_observation,
@@ -27,6 +27,7 @@ from .invariants import (
 )
 
 __all__ = [
+    "BeliefResourceExhausted",
     "PEnumerator",
     "assert_all_consistent_with_observation",
     "assert_cardinality_bound",
