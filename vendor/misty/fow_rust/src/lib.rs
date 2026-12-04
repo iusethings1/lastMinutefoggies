@@ -2475,6 +2475,80 @@ fn eq_traverse(
     }
 }
 
+/// Counterfactual-weighted full-width PCFR+ traversal (Obscuro parity K1.4).
+///
+/// Differs from `eq_traverse(.., full_cfv_backprop=true)` in two ways that make
+/// it a standard CFR update (checked against `cfr/reference_pcfr.py` on Kuhn):
+/// * each instantaneous regret is weighted by the counterfactual reach
+///   `cf_reach` (root weight x opponent action probabilities above the node);
+/// * regret writes are deferred into `pending` and applied once per infoset
+///   after the pass, so every node of an infoset sees the same iterate and the
+///   PCFR+ threshold `max(R + r, 0)` acts on the infoset's summed regret.
+/// PUCT bookkeeping and `last_strategy` are recorded as in `eq_traverse`.
+fn eq_traverse_cf(
+    nodes: &[EqNode],
+    infosets: &mut [EqInfoset],
+    pending: &mut FxHashMap<(u32, u32), f64>,
+    node_id: u32,
+    traverser_white: bool,
+    perspective_white: bool,
+    cf_reach: f64,
+) -> f64 {
+    let nid = node_id as usize;
+    if nodes[nid].is_terminal {
+        let tw = nodes[nid].terminal_val_white;
+        return if traverser_white { tw } else { -tw };
+    }
+    if nodes[nid].child_nodes.is_empty() {
+        let v = nodes[nid].leaf_value;
+        return if traverser_white == perspective_white { v } else { -v };
+    }
+    let iset = nodes[nid].infoset;
+    let keys = &nodes[nid].child_keys;
+    let strategy = eq_current_strategy(&infosets[iset as usize], keys);
+    infosets[iset as usize].visits += 1;
+    let n = nodes[nid].child_nodes.len();
+    if nodes[nid].to_move_white == traverser_white {
+        let mut action_values = vec![0.0f64; n];
+        for i in 0..n {
+            action_values[i] = eq_traverse_cf(
+                nodes, infosets, pending, nodes[nid].child_nodes[i],
+                traverser_white, perspective_white, cf_reach,
+            );
+        }
+        let mut node_value = 0.0f64;
+        for i in 0..n {
+            node_value += strategy[i] * action_values[i];
+        }
+        let im = &mut infosets[iset as usize];
+        for i in 0..n {
+            let k = keys[i];
+            let av = action_values[i];
+            *pending.entry((iset, k)).or_insert(0.0) += cf_reach * (av - node_value);
+            let stats = im.actions.entry(k).or_default();
+            stats.last_strategy = strategy[i];
+            stats.visit_count += 1;
+            stats.value_sum += av;
+            stats.value_sq_sum += av * av;
+        }
+        node_value
+    } else {
+        let mut node_value = 0.0f64;
+        for i in 0..n {
+            let child_value = eq_traverse_cf(
+                nodes, infosets, pending, nodes[nid].child_nodes[i],
+                traverser_white, perspective_white, cf_reach * strategy[i],
+            );
+            node_value += strategy[i] * child_value;
+        }
+        let im = &mut infosets[iset as usize];
+        for i in 0..n {
+            im.actions.entry(keys[i]).or_default().last_strategy = strategy[i];
+        }
+        node_value
+    }
+}
+
 /// MERGED single-walk PCFR+ traversal (full-CFV only): updates BOTH players'
 /// regrets in ONE post-order walk, instead of the two separate `eq_traverse`
 /// walks (one per traverser). Returns the node value in WHITE POV.
@@ -3451,6 +3525,41 @@ impl EqEngine {
                 );
             }
         }
+    }
+
+    /// Counterfactual-weighted full-width PCFR+ pass (Obscuro parity K1.4; opt-in,
+    /// not used by any existing profile). Alternating: the perspective player
+    /// updates first, then the opponent against the updated strategy.
+    /// `root_weights[i]` is root i's chance probability (any positive scale).
+    fn equilibrium_pass_cf(
+        &mut self,
+        root_ids: Vec<u32>,
+        perspective_white: bool,
+        root_weights: Vec<f64>,
+    ) -> PyResult<()> {
+        if root_weights.len() != root_ids.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "equilibrium_pass_cf: {} weights for {} roots",
+                root_weights.len(),
+                root_ids.len()
+            )));
+        }
+        let mut pending: FxHashMap<(u32, u32), f64> = FxHashMap::default();
+        for &traverser in &[perspective_white, !perspective_white] {
+            pending.clear();
+            for (&r, &w) in root_ids.iter().zip(root_weights.iter()) {
+                eq_traverse_cf(
+                    &self.nodes, &mut self.infosets, &mut pending,
+                    r, traverser, perspective_white, w,
+                );
+            }
+            for (&(iset, k), &r) in pending.iter() {
+                let stats = self.infosets[iset as usize].actions.entry(k).or_default();
+                stats.regret = (stats.regret + r).max(0.0);
+                stats.last_regret = r;
+            }
+        }
+        Ok(())
     }
 
     /// Resolve-gadget per-world-weighted equilibrium pass (proper-gadget Step 1).
