@@ -117,6 +117,7 @@ def replay_game(path: Path, perspective: chess.Color, args, profile) -> list[dic
                     "visits_per_iter": round(scope["infoset_visits"] / sol.iterations, 1)
                     if scope and sol and sol.iterations else None,
                     "component_ms": {k: round(v, 2) for k, v in sol.component_ms.items()} if sol else {},
+                    "expansion_stats": dict(getattr(sol, "expansion_stats", {}) or {}) if sol else {},
                     "policy_action": strategy.last_policy_action,
                     "peak_rss_mb": _peak_rss_mb(),
                 })

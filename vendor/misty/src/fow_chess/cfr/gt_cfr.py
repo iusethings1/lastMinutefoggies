@@ -32,6 +32,7 @@ from __future__ import annotations
 import math
 import os
 import random
+import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -791,6 +792,12 @@ class MultiRootGTCFRSolution:
     counters); ``eq_pass``, ``select_leaf``, ``kluss``, ``expand_seed``
     (rust-tree-driver call sites). Empty when the solver doesn't populate it
     (Python-tree path)."""
+
+    expansion_stats: dict[str, int] = field(default_factory=dict)
+    """Rust-tree path only (K3 starvation diagnostic): ``expansions``,
+    ``budget``, ``select_none`` (iterations whose leaf selection found no
+    expandable leaf) and ``budget_spent_at`` (iteration the budget ran out;
+    -1 if it did not)."""
 
     root_ids: list[int] = field(default_factory=list)
     """Rust-tree root node ids used by this solve. Surfaced so callers can
@@ -1723,6 +1730,13 @@ def solve_multiroot_rust_tree(
 
     if expansion_budget is None:
         expansion_budget = iterations * len(root_boards)
+    # K3 (Obscuro parity): FOW_EXPANSION_CAP overrides the budget; "none"
+    # lifts it (the time budget then bounds expansion). Unset = unchanged.
+    _cap = os.environ.get("FOW_EXPANSION_CAP", "").strip().lower()
+    if _cap == "none":
+        expansion_budget = sys.maxsize
+    elif _cap:
+        expansion_budget = int(_cap)
     t_start = time.monotonic()
 
     # Component timers — accumulated ns across the solve, reported in ms
@@ -1784,6 +1798,8 @@ def solve_multiroot_rust_tree(
     else:
         root_ids = [eng.add_root_from_fen(rules.root_fen(b)) for b in root_boards]
     expansions_done = 0
+    select_none = 0
+    budget_spent_at = -1
     root_sizes: list[int] = []
     for rid in root_ids:
         sz = 1
@@ -2057,6 +2073,10 @@ def solve_multiroot_rust_tree(
                 expand_ns += time.monotonic_ns() - _t0
                 expansions_done += 1
                 root_sizes[best_i] += added
+                if expansions_done == expansion_budget:
+                    budget_spent_at = t
+            else:
+                select_none += 1
         iters_completed += 1
 
         # Periodic convergence check (cheap: one current_strategy round-trip per
@@ -2087,6 +2107,8 @@ def solve_multiroot_rust_tree(
         "expand_seed": expand_ns / 1e6,
     }
     total_tree_nodes = int(eng.tree_kluss_sizes()[0])
+    expansion_stats = {"expansions": expansions_done, "budget": expansion_budget,
+                       "select_none": select_none, "budget_spent_at": budget_spent_at}
 
     t_half = half_budget_reached_at if half_budget_reached_at is not None else iters_completed // 2
 
@@ -2098,6 +2120,7 @@ def solve_multiroot_rust_tree(
             elapsed_seconds=time.monotonic() - t_start,
             strategy_history_at_root=strategy_history, t_half=t_half,
             component_ms=component_ms,
+            expansion_stats=expansion_stats,
             root_ids=list(root_ids),
         )
     gadget_applied = None
@@ -2147,5 +2170,6 @@ def solve_multiroot_rust_tree(
         strategy_history_at_root=strategy_history,
         action_values_at_root=action_values, t_half=t_half,
         component_ms=component_ms,
+        expansion_stats=expansion_stats,
         root_ids=list(root_ids),
     )
