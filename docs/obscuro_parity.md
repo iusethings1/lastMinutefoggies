@@ -44,6 +44,24 @@ Line numbers refer to tag `misty-baseline-5ba2c31-local`.
 - `python -m experiments.obscuro.bench_replay` replays the 10 games in `tests/fixtures/games/fow-eval-seed1` from both sides.
 - It records belief update time separately from search-loop time, plus iterations, nodes, infosets, belief size and status, and peak RSS.
 
+**Baseline bench result (M0 gate).**
+- **Setup:** `m0-baseline-v1.6-b0.5-cap500k-s1-merged` = v1.6, 0.5 s search budget, belief cap 500k, seed 1, SF19.
+- **Corpus:** all 10 fixture games from both sides, 971 decisions. Games 0–8 come from run `-r2`; game 9 from run `-r2-g9`. The first attempt crashed in game 9, before the harness handled an empty belief.
+- **Guard caveat:** the bench uses the profile's own (upstream) catastrophe prune. The arena's default `king-safe-prune-v1` is not installed by the bench.
+
+| Phase | n | Search loop (median) | Whole `pick_move` median / p90 / p99 / max (ms) | Belief update median / p99 / max (ms) | Iterations | Nodes | Infosets | Belief size \|P\| (median) | Downsampled |
+|---|---|---|---|---|---|---|---|---|---|
+| all | 971 | 500 ms | 2211 / 3338 / 4548 / 5708 | 5 / 460 / 1429 | 447 | 8,872 | 2,671 | 6,606 | 721 (74%) |
+| opening (≤20) | 200 | | 2289 / 2784 / 3353 / 3504 | 5 / 705 / 1429 | 325 | 9,865 | 2,902 | 13,988 | 35 |
+| middlegame | 340 | | 2545 / 3493 / 4822 / 5225 | 6 / 460 / 538 | 380 | 8,987 | 2,757 | 9,355 | 271 |
+| endgame (>60) | 431 | | 1783 / 3314 / 4387 / 5708 | 4 / 425 / 930 | 930 | 7,952 | 2,299 | 4,058 | 415 |
+
+- **The search budget is respected; the move is not.** The search loop stays at 0.5 s (p99 504 ms). Each `pick_move` spends a further median 1.7 s (p90 2.8 s, max 5.2 s) **outside the budget**.
+  - A cProfile of one decision attributes almost all of that to the post-search commit guards, `_commit_material_check` and `_catastrophe_prune` (`engine_v2.py:686, 836`). They are pure-Python SEE/material scans over every sampled world and candidate move.
+  - Obscuro has no such guards. Jesus's J4 proposes disabling vetoes in `obscuro-repro`.
+- **Belief collapse:** one belief ran empty (`game-0009`, White, own move at ply 51). The cap had dropped the true world, and a later own move fitted no remaining one. Live play switches to the fallback bot in this case.
+- **Peak memory:** 811 MB RSS for the engine process.
+
 ## Akshat (K1–K4)
 
 | Item | Paper | Code | Current behaviour | Gap | Status |

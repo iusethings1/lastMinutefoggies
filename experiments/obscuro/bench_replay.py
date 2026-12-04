@@ -124,10 +124,19 @@ def replay_game(path: Path, perspective: chess.Color, args, profile) -> list[dic
             board.push(move)
             obs = observation_from_transition(prev, board, perspective)
             t0 = time.monotonic()
-            if prev.turn == perspective:
-                strategy.observe_own_move(move, obs)
-            else:
-                strategy.observe_opp_move(obs)
+            try:
+                if prev.turn == perspective:
+                    strategy.observe_own_move(move, obs)
+                else:
+                    strategy.observe_opp_move(obs)
+            except RuntimeError as error:
+                # A capped belief that dropped the truth can become empty
+                # (live play switches to a fallback bot here). Record and stop.
+                if not str(error).startswith("P became empty after "):
+                    raise
+                rows.append({"game": path.name, "perspective": "white" if perspective else "black",
+                             "ply": ply, "event": "belief_empty", "error": str(error)})
+                break
             belief_ms += (time.monotonic() - t0) * 1000
     finally:
         strategy.close()
@@ -147,10 +156,12 @@ def summarize(rows: list[dict]) -> dict:
     metrics = ("belief_update_ms", "pick_ms", "search_loop_ms", "iterations",
                "tree_nodes", "infosets", "internal_nodes", "kluss_keep",
                "visits_per_iter", "belief_size")
+    events = [r for r in rows if "event" in r]
+    rows = [r for r in rows if "event" not in r]
     groups = {"all": rows}
     for name in ("opening", "middlegame", "endgame"):
         groups[name] = [r for r in rows if r["phase"] == name]
-    return {
+    return {"belief_empty_events": len(events)} | {
         group: {m: _quantiles([r[m] for r in sel if r.get(m) is not None]) for m in metrics}
         | {"downsampled_decisions": sum(r["belief_status"] == "downsampled" for r in sel)}
         for group, sel in groups.items()
