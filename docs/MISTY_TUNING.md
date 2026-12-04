@@ -1,6 +1,8 @@
 # Native Misty tuning through 30 seconds and leaf depth 4
 
-Status: **partial: 245 initial-screen games in the 2026-11-29 download** (America/New_York). The six-hour runner update is locally verified and ready to submit. No neural training is part of this campaign. It uses the existing native Misty and Stockfish 14 build and the frozen best320 fallback.
+**Superseded for future runs (2026-12-03):** use [Practical Misty tuning](MISTY_PRACTICAL.md), `jobs/misty_practical.sbatch`, and the new `misty-practical-20261203` output. That implemented study has seven candidates, no new allowance above 5 seconds, and 616 games. The commands below document the archived broad campaign and would resume its retired long-budget grid.
+
+Status: **partial: 998 initial-screen games in the 2026-12-02 download** (America/New_York). Six-hour execution is measured and working. The [new cost/strength audit](../out/cluster/misty-tuning-20261127/analysis-998-20261202/report.md) recommends replacing the broad long-budget grid with a focused practical-budget study; that scientific replacement is not implemented by these existing launch commands. No neural training is part of this campaign. It uses the existing native Misty and Stockfish 14 build and the frozen best320 fallback.
 
 The goal is the strongest measured native configuration. A generous **3600+60** clock is used for the strength stages, so 30-second solver allowances can be exercised without the original blitz clock deciding the result. The native move budget excludes belief-update and commit costs; full turn costs still count. A separate **180+2** track tests clock allocation and practical performance. Scores from these tracks are never pooled.
 
@@ -130,7 +132,7 @@ cd ~/fow
 sbatch --time=06:00:00 jobs/misty_tuning.sbatch
 ```
 
-Actual new six-hour ORCD scheduling and throughput remain unmeasured. The runner reduces queue turnover and tail idle time; it does not shorten native search allowances. The legacy resource/time limits are not reused by new successors.
+Six new application windows completed 728 games with 99.97% slot occupancy and 95.03% completed-game utilization. The remaining cost is dominated by long native allowances. These commands still resume the original broad grid, including its 30-second reference; consult the linked analysis before resuming it. The legacy resource/time limits are not reused by new successors.
 
 ## Artifacts
 
@@ -167,7 +169,7 @@ The five retained upstream material/capture controls are shipped in `bots/misty/
 
 The six-hour runner adds four checks for cached-game reuse, interrupted-phase resume, actual native-process-group cleanup at deadline, and propagation of real protocol failures. An isolated frozen-science native campaign was interrupted and resumed through all eleven stages; a later runner version reused all 22 compressed game files and the original manifest without byte changes. Mocked shell tests verify six-hour successor arguments, transient retries, persistent outage, completion without another job and error exits. These are bounded pipeline checks, not new strength evaluations.
 
-Targeted checks cover the selected grid, deterministic stage selection, color-pair score units, selector support, isolated environment overrides, shared native/tuning telemetry writes, cached corruption and cached protocol-failure rejection. Existing online-RL checks and the real-belief king-safe-prune regressions are retained. Bounded native games verify depth 4, all four selectors and the actual clock-aware path. An isolated reduced-budget/capped campaign exercises every stage; capped draws are pipeline checks, not strength measurements. Completed and interrupted resume are checked without changing cached game bytes. Shell continuation tests use mocked Slurm commands, including transient retry success, persistent outage, completion and training failure. The original nine ORCD allocations are analyzed in the linked timing report. New six-hour scheduling and production strength remain unconfirmed.
+Targeted checks cover the selected grid, deterministic stage selection, color-pair score units, selector support, isolated environment overrides, shared native/tuning telemetry writes, cached corruption and cached protocol-failure rejection. Existing online-RL checks and the real-belief king-safe-prune regressions are retained. Bounded native games verify depth 4, all four selectors and the actual clock-aware path. An isolated reduced-budget/capped campaign exercises every stage; capped draws are pipeline checks, not strength measurements. Completed and interrupted resume are checked without changing cached game bytes. Shell continuation tests use mocked Slurm commands, including transient retry success, persistent outage, completion and training failure. The original nine ORCD allocations are analyzed in the linked timing report. Six-hour throughput is now measured in the 998-game audit; a practical-budget winner remains unconfirmed.
 
 Useful local entrypoints:
 

@@ -10,8 +10,12 @@
 - /artifacts/
 - /venv/
 - /env/
-- .*/
+- target/
 - __pycache__/
+# Include Misty's manifests, lock, licenses, runtime data and test fixtures.
++ /vendor/misty/***
++ /.AGENTS/***
+- .*/
 + */
 + *.py
 + *.sh

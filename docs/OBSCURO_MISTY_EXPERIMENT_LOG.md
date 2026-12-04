@@ -148,7 +148,13 @@ The performance-first campaign now tests selected solver allowances through 30 s
 
 The 245 downloaded tuning games cover only 8–10 games per configuration. The [canonical stage146 update](RL_EXPERIMENT_HISTORY.md#stage-146) and [timing report](../out/cluster/misty-tuning-20261127/analysis/report.md) verify provenance and quantify why progress was slow: 22.63-minute mean games, 99.31% of measured time in native pick/search/guards, and repeated queue transitions caused by the old first-hour launch cutoff. The new entrypoint requests six hours, uses eight simple game loops until 5h55, preserves the existing frozen science/manifest and completed games, and retries uncompleted games without scoring them. [Runbook](MISTY_TUNING.md) includes cancellation, scheduler-only sync, preflight, launch, log and download commands. New six-hour server throughput remains unmeasured; no remote jobs were changed during this update.
 
+### 2026-12-02 · 998-game cost/strength audit and proposed pruning
+
+All 998 game hashes and applied settings verify. Matchups with either engine at 30 seconds consumed 91.48% of completed-game time; removing the 30-second opponent is as important as removing 30-second candidates. The six-hour runner now has measured 99.97% slot occupancy and 95.03% completed-game utilization. A 5s/depth 1/64-root setting is promising but unconfirmed; deeper leaves have no clear practical-budget gain. The recommended replacement uses 1/1.5/2/3.5/5s, depth 1, 32 roots with two 64-root checks, and roughly 616 targeted games instead of the full 15k–20k design. Existing 10-second results supply the small upper-budget reference. The [canonical stage146 update](RL_EXPERIMENT_HISTORY.md#stage-146) and [full 998-game report](../out/cluster/misty-tuning-20261127/analysis-998-20261202/report.md) contain paired comparisons, uncertainty, cost estimates and limitations. This is an analysis/recommendation; no frozen plan, jobs or native settings were changed.
+
 ### New run template
+
+Before starting another run, the currently prepared campaign is [Practical Misty tuning](MISTY_PRACTICAL.md), recorded in [stage147](RL_EXPERIMENT_HISTORY.md#stage-147) on 2026-12-03. It implements the accepted seven-arm 1–5s design with corrected guards, depth1, two frozen practical references and 616 games under 180+2. No new 10/15/20/30s games are scheduled. Native smoke/resume and 29 targeted tests passed; no production games or server jobs were launched. The old 998-game archive remains separate evidence under its original clock.
 
 - **Date, run ID, status**
 - **Question and comparison**

@@ -13,3 +13,6 @@ logs/
 # Frozen tournament configurations are source inputs.
 !experiments/rosters/*.json
 !experiments/fixtures/misty_guard_reversals.json
+
+# Upstream runtime assets are vendored source.
+!vendor/misty/**/*.json

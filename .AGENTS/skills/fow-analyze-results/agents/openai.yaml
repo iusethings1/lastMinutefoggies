@@ -1,0 +1,4 @@
+interface:
+  display_name: "Analyze FoW Experiment Results"
+  short_description: "Audit experiment evidence and update the findings record"
+  default_prompt: "Use $fow-analyze-results to analyze this experiment, inspect its raw metrics and charts, and update the appropriate experiment-history Markdown."

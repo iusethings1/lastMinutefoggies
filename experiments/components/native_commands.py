@@ -25,7 +25,7 @@ WEIGHT, BUDGET = 0.25, 0.5
 
 
 def command(seed, telemetry, model=None):
-    paths = (SITE, MISTY / "src", EXTERNAL / "misty-hybrid-python")
+    paths = (MISTY / "src", SITE, EXTERNAL / "misty-hybrid-python")
     argv = (
         "env",
         "PYTHONDONTWRITEBYTECODE=1",

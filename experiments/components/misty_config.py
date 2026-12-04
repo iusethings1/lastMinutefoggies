@@ -15,7 +15,7 @@ EXTERNAL = ROOT / "out/external"
 MISTY_COMMIT = "5ba2c31e52868ba79e34e3eb2e042e14847ab4a9"
 
 
-MISTY = EXTERNAL / "misty-5ba2c31"
+MISTY = ROOT / "vendor/misty"
 
 
 SITE = EXTERNAL / "misty-python"

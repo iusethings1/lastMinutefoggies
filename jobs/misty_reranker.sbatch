@@ -17,7 +17,7 @@ if ! command -v conda >/dev/null; then
 fi
 source "$(conda info --base)/etc/profile.d/conda.sh"
 conda activate "$PWD/.conda-misty"
-export PYTHONPATH="$PWD/out/external/misty-5ba2c31/src"
+export PYTHONPATH="$PWD/vendor/misty/src"
 export PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 RAYON_NUM_THREADS=1
 output="${FOW_RERANK_OUTPUT:-$PWD/out/experiments/misty-reranker-v1}"

@@ -26,7 +26,7 @@ if [[ ! -f "$code/.ready" ]]; then
         --exclude='__pycache__/' --exclude='game_data/' --exclude='logs/' --exclude='build/' \
         --include='*/' --include='*.py' --include='*.sbatch' --include='*.json' --exclude='*' "$project/" "$code/"
     mkdir -p "$code/misty-src"
-    rsync -a --exclude='__pycache__/' "$project/out/external/misty-5ba2c31/src/" "$code/misty-src/"
+    rsync -a --exclude='__pycache__/' "$project/vendor/misty/src/" "$code/misty-src/"
     if [[ ! -e "$code/out" && ! -L "$code/out" ]]; then ln -s "$project/out" "$code/out"; fi
     touch "$code/.ready"
 fi

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Prepare FoW Server Experiment"
+  short_description: "Implement and package an ORCD training experiment"
+  default_prompt: "Use $fow-server-experiment to implement this FoW experiment, prepare its sbatch file, and give me the server commands."

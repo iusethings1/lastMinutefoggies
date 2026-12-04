@@ -1,5 +1,8 @@
 # Fog of War Chess starter kit
 
+New contributors: start with the [project skills and setup guide](.AGENTS/README.md).
+The editable Misty engine is in [`vendor/misty/`](vendor/README.md).
+
 Experimental findings, chronological results, and evidence are maintained only in [EXPERIMENT_HISTORY.md](docs/EXPERIMENT_HISTORY.md). Saved artifacts live under `out/experiments/` with descriptive names. This README documents usage.
 
 ## Download public replays

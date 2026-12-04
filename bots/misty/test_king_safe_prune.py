@@ -1,6 +1,6 @@
 """Real-belief regressions and retained upstream catastrophe-prune controls.
 
-PYTHONPATH=out/external/misty-5ba2c31/src .venv/bin/python -m unittest \
+PYTHONPATH=vendor/misty/src .venv/bin/python -m unittest \
   bots.misty.test_king_safe_prune -v
 """
 import importlib.util

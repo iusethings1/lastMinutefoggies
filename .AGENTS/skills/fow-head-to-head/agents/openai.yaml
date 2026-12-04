@@ -1,0 +1,4 @@
+interface:
+  display_name: "Evaluate FoW Models Head to Head"
+  short_description: "Run frozen-policy matches and report scores and charts"
+  default_prompt: "Use $fow-head-to-head to compare these FoW models in balanced matches, produce scores and a chart, and record the takeaways in the experiment history."

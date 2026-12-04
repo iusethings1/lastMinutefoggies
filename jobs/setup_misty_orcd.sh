@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$PWD
 env_path="$repo/.conda-misty"
-misty="$repo/out/external/misty-5ba2c31"
+misty="$repo/vendor/misty"
 stockfish="$repo/out/external/stockfish14/src"
 
 if ! command -v conda >/dev/null; then

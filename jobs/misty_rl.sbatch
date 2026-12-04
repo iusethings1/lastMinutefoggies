@@ -30,7 +30,7 @@ if [[ ! -f "$code/.ready" ]]; then
         --include='*/' --include='*.py' --include='*.sbatch' --exclude='*' \
         "$project/" "$code/"
     mkdir -p "$code/misty-src"
-    rsync -a --exclude='__pycache__/' "$project/out/external/misty-5ba2c31/src/" "$code/misty-src/"
+    rsync -a --exclude='__pycache__/' "$project/vendor/misty/src/" "$code/misty-src/"
     if [[ ! -e "$code/out" && ! -L "$code/out" ]]; then
         ln -s "$project/out" "$code/out"
     fi
