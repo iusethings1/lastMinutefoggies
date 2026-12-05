@@ -167,6 +167,47 @@ The extra iterations do not come from a faster pass: per-pass cost is higher tha
 - **Move time:** median 0.90 s vs 0.89 s, p95 5.14 s vs 5.09 s. Both are slower than in the first run, which suggests more load on the machine during this run; the two engines are equal.
 - **Both runs combined (300 games, 150 pairs):** new scored **0.552**, 95% interval **0.498–0.605**. That is borderline significant, the lower bound just under 0.5. Of the ~16 points above an even score, forfeits account for a net 2 (old Misty forfeited 5 times, the new engine 3).
 
+## `obscuro-repro` systems measurements (K1.1, K2.3, M5): December 2026
+
+This section measures Jesus's integrated `obscuro-repro` path (`bots/obscuro_native/arena.py`, `IncrementalChessSession`), not the v1.6 path above.
+
+**Setup**
+- Bench: `experiments/obscuro/bench_repro.py`. It replays the 10 fixture games from both sides through the same objects as the native arena; the recorded move is played.
+- Engine settings: Stockfish 14 with the pinned network, `material` fallback, 0.5 s budget, 1 search worker, 256 roots.
+- Per-phase timings come from new telemetry fields only (`phase_seconds`, evaluator `eval_seconds`, arena `belief_seconds`, `peak_rss_mb`).
+
+**Finding 1: the exact belief was the binding constraint.**
+- The pure-Python `ExactStateBelief` took 15 s to go from 1.4k to 30k states, and 235 s for 381k states (game 0000, Black, ply 9).
+- From about 3k states, `prepare` exceeded the 0.5 s budget, so the search did 1 iteration per move.
+- Every one of the 20 game sides stopped by ply 15.
+- Live pilot (3 pairs against old Misty, `out/obscuro/match/h-repro-vs-oldmisty-pilot-p3-s3000`): 3 of 6 games were forfeited on `ResourceLimit` (100k states) at plies 36–56.
+
+**Fixes**
+- *Exact Python fast path*: `ExactStateBelief.advance`. The old loop is kept as `advance_reference`. 3.4× faster, with step-by-step differential tests.
+- *Native belief*: `fow_rust.CourseStateBelief` with the wrapper `NativeStateBelief`, now the default backend.
+  - It reproduces the referee and python-chess semantics that the Python keys depend on, including the ep square after every double push and python-chess castling letters.
+  - Tests check every state, private history and root sample for equality with the Python belief, and check the referee primitives against python-chess on 80 random 300-ply games.
+
+| States after the update (game 0000, Black) | Python | Native |
+|---|---|---|
+| 1.4k → 30k (ply 7) | 51 s (15 s fast path) | 0.02 s |
+| 22.7k → 381k (ply 9) | 235 s (fast path) | 0.26 s |
+| 680k → 7.5M (ply 15) | — | 7.7 s, 8 GB RSS |
+
+Native costs about 1 KB per state, so a 1M-state limit costs about 1.2 GB and under 1 s per update.
+
+**Corpus bench, native belief** (`out/obscuro/bench_repro/p2-native-*`)
+
+| Limit | Decisions | Stops (`ResourceLimit` / other) | Median stop ply | Median belief / prepare / search s | Median iterations |
+|---|---|---|---|---|---|
+| Python, 100k | 99 | 17 / 3 | 10 | 1.27 / 0.34 / 0.15 | 2 |
+| Native, 100k | 70 | 14 / 6 | 10 | 0.002 / 0.28 / 0.22 | 4 |
+| Native, 1M | 196 | 16 / 3 | 15 | 0.008 / 0.36 / 0.15 | 2 |
+
+- **Exact support is large on these fixture games:** 7–10M states in the early middlegame. No practical limit covers it. In live play against old Misty the beliefs stayed smaller (the 100k limit bound only at plies 36–56).
+- **Next bottleneck: `prepare`.** Median 0.28–0.36 s, mostly 256 single Stockfish root evaluations (median evaluator time 0.15–0.20 s per decision). At a 0.5 s budget that leaves 2–4 solver iterations; at the paper's 5 s it is minor.
+- **Crash for Jesus (`UndefinedBlueprintValue`):** "Opponent root has zero counterfactual reach" (`analysis/obscuro_partial.py:318`) fires at White's second decision in 1–6 of 10 White replays per run. The count varies because the first search is timing-dependent. It happens when the recorded opponent move lands in a root the previous blueprint gave zero counterfactual reach, the zero-CF root case his runbook lists as unsupported. In live play it would crash the bot.
+
 ## Jesus (J1–J4)
 
 To be filled by Jesus: KLUSS, persistent blueprint, gifts and gadgets, purification.
