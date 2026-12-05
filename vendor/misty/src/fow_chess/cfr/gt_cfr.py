@@ -1446,7 +1446,7 @@ def _concurrent_grow(eng, root_ids, root_sizes, *, evaluators, perspective, rule
 
 def _rust_expand_and_seed(
     eng, node_id: int, stockfish_eval, perspective, rules, persp_white: bool,
-    local_seed: bool = False,
+    local_seed: bool = False, *, initialize_once: bool = False,
 ) -> int:
     """Stockfish FFI batch boundary (design option A): the Rust tree expands a
     node, Python evaluates the new leaves (mirroring expand_leaf's child-eval:
@@ -1476,7 +1476,9 @@ def _rust_expand_and_seed(
             values.append(
                 rules.material_leaf_eval(rules.board_from_fen(eng.node_fen(cid)), perspective)
             )
-    if local_seed:
+    if initialize_once:
+        eng.seed_expansion_once(node_id, values, persp_white)
+    elif local_seed:
         eng.seed_expansion(node_id, values, persp_white, local=True)
     else:
         eng.seed_expansion(node_id, values, persp_white)
@@ -1838,6 +1840,18 @@ def solve_multiroot_rust_tree(
 
     if not root_boards:
         raise ValueError("at least one root required")
+    if full_cfv_backprop or resolve_gadget or _eq_toggles()[0] != "legacy":
+        # Fresh native roots share one acting-player infoset. Arbitrary FENs
+        # with different own observations/action spaces cannot form that game.
+        # Reject before resetting caller-owned state or launching the evaluator.
+        actor = rules.to_move(root_boards[0])
+        index = 0 if rules.is_first_player(actor) else 1
+        def root_signature(board):
+            return (rules.to_move(board), rules.observation_keys(board, board)[index],
+                    frozenset(rules.action_key(move) for move in rules.pseudo_legal_moves(board)))
+        signature = root_signature(root_boards[0])
+        if any(root_signature(board) != signature for board in root_boards[1:]):
+            raise ValueError("Full-CFV/gadget roots must share one acting-player observation and action set; use a canonical history adapter for distinct infosets")
     if rng is None:
         rng = random.Random(0)
     # Game-agnostic: persp_white = "is the perspective the first player" (chess
@@ -1948,6 +1962,14 @@ def solve_multiroot_rust_tree(
             )
     else:
         root_ids = [eng.add_root_from_fen(rules.root_fen(b)) for b in root_boards]
+    # The historical carryover flags retain opaque native infoset IDs across
+    # turns, without canonical history rebasing. Preserve their old reseeding
+    # behavior explicitly; this is compatibility, NOT paper-faithful reuse.
+    # The supported reproduction adapter rebuilds a fresh canonical scoped game
+    # and captures its old blueprint separately. Fresh full-CFV/gadget trees
+    # initialize each infoset once as Appendix C.5 requires.
+    initialize_once = ((full_cfv_backprop or resolve_gadget)
+                       and not (carryover_infosets or carryover_subtree))
     expansions_done = 0
     select_none = 0
     budget_spent_at = -1
@@ -1956,7 +1978,8 @@ def solve_multiroot_rust_tree(
         sz = 1
         if not eng.node_is_terminal(rid):
             _t0 = time.monotonic_ns()
-            sz += _rust_expand_and_seed(eng, rid, stockfish_eval, perspective, rules, persp_white, _local_seed)
+            sz += _rust_expand_and_seed(eng, rid, stockfish_eval, perspective, rules, persp_white,
+                                        _local_seed, initialize_once=initialize_once)
             expand_ns += time.monotonic_ns() - _t0
             expansions_done += 1
         root_sizes.append(sz)
@@ -2236,7 +2259,8 @@ def solve_multiroot_rust_tree(
             select_ns += time.monotonic_ns() - _t0
             if leaf is not None:
                 _t0 = time.monotonic_ns()
-                added = _rust_expand_and_seed(eng, leaf, stockfish_eval, perspective, rules, persp_white, _local_seed)
+                added = _rust_expand_and_seed(eng, leaf, stockfish_eval, perspective, rules, persp_white,
+                                              _local_seed, initialize_once=initialize_once)
                 expand_ns += time.monotonic_ns() - _t0
                 expansions_done += 1
                 root_sizes[best_i] += added

@@ -82,10 +82,8 @@ def test_cf_pass_rejects_mismatched_weights(kuhn):
         eng.equilibrium_pass_cf(roots, True, [1.0])
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "Known deviation (docs/obscuro_parity.md): the legacy full-CFV pass omits "
-    "counterfactual-reach weighting and thresholds regret per node visit; on "
-    "Kuhn its Nash gap stays near 0.33"))
+# The integrated full-CFV paths now use frozen infoset aggregation and
+# counterfactual reach, so these former expected failures are real regressions.
 @pytest.mark.parametrize("mode", ["two_pass_full", "merged"])
 def test_legacy_full_cfv_pass_converges(kuhn, mode):
     eng, roots, iset_id, action_id = load(kuhn)

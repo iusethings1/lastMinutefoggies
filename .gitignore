@@ -16,3 +16,6 @@ logs/
 
 # Upstream runtime assets are vendored source.
 !vendor/misty/**/*.json
+
+# Small portable identity/evidence ledger for the Obscuro P0 audit.
+!docs/obscuro_p0_manifest.json

@@ -71,8 +71,10 @@ printf 'uci\nquit\n' | "$FOW_STOCKFISH"
 ```
 
 Verify the UCI version and network identity for pinned experiments. The current
-leaf uses UCI depth-limited search (`FOW_SF_LEAF_DEPTH`, default 1), which is not
-proof of parity with the paper's modified static evaluator. Some upstream
+leaf uses UCI depth-limited search (`FOW_SF_LEAF_DEPTH`, default 1). Paper C.5
+explicitly uses parent-position depth-1 MultiPV to evaluate all children in one
+call, so UCI/depth 1 alone is not a discrepancy. Verify MultiPV batching,
+utility normalization, FoW/legal-move handling and initialization. Some upstream
 golden tests expect Stockfish 18 instead; read those tests before interpreting
 a version-sensitive failure.
 

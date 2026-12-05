@@ -182,11 +182,22 @@ pytestmark_e2e = pytest.mark.skipif(
 
 
 def _boards():
-    b1 = chess.Board()
-    b2 = chess.Board()
-    b2.push(chess.Move.from_uci("e2e4"))
-    b2.push(chess.Move.from_uci("e7e5"))
-    return [b1, b2]
+    # One common private history: White e2e3, then an unobserved black pawn
+    # move. Startpos/e4e5 used previously have different OWN piece locations
+    # and cannot legitimately share native root infoset zero.
+    from fow_chess.observation import observation_from_transition
+    from fow_chess.rules import ChessRules
+    previous = chess.Board()
+    previous.push(chess.Move.from_uci("e2e3"))
+    boards = []
+    for move in ("b7b6", "g7g6"):
+        board = previous.copy()
+        board.push(chess.Move.from_uci(move))
+        boards.append(board)
+    rules = ChessRules()
+    assert observation_from_transition(previous, boards[0], chess.WHITE) == observation_from_transition(previous, boards[1], chess.WHITE)
+    assert {rules.action_key(move) for move in rules.pseudo_legal_moves(boards[0])} == {rules.action_key(move) for move in rules.pseudo_legal_moves(boards[1])}
+    return boards
 
 
 @pytestmark_e2e

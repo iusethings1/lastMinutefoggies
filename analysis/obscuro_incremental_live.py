@@ -1,0 +1,258 @@
+"""Sequential growing-tree chess search with explicit old-profile provenance.
+
+Exact feasible support is separate from the sampled search roots. Current games
+are extended one selected history at a time; an unexpanded history contributes
+its constant evaluator utility and never forces neighboring histories to expand.
+"""
+from collections import Counter
+from contextlib import nullcontext
+from dataclasses import replace
+from fractions import Fraction
+import hashlib
+import json
+import random
+import time
+
+from analysis.obscuro_chess_game import ChessHistory, _infoset, _validate_history, ResourceLimit
+from analysis.obscuro_commit import TimedStep, commit_last
+from analysis.obscuro_growing import NativeGrowingSearch, ChessExpander
+from analysis.obscuro_growing_commit import GrowingGadgetSearch
+from analysis.obscuro_kluss import HistoryForest, HistoryNode
+from analysis.obscuro_live import LiveResult
+from analysis.obscuro_partial import (PartialBlueprint, PrefixReach, evaluate_partial,
+                                      partial_retained_root_groups)
+from analysis.obscuro_resolve import SharedContinuation, RootGroup, new_root_alternate_us, resolve_distribution
+from analysis.obscuro_reuse import Reach, freeze_blueprint
+from analysis.obscuro_state_belief import course_state_key
+
+
+def state_key(record):
+    return course_state_key(record)
+
+
+def _singleton(record):
+    # This is an explicit C.1 model assumption for a newly sampled state,
+    # not a fabricated real observation supplied to the actor. Only the modeled
+    # opponent sees the full state/history token; our private history is intact.
+    token = 'assumed-perfect-information/' + hashlib.sha256(
+        repr(state_key(record)).encode()).hexdigest()
+    opponent = record.private[1]
+    last = opponent.events[-1]
+    from analysis.obscuro_reuse import PrivateHistory
+    private = (record.private[0], PrivateHistory(opponent.events[:-1]).observe(token).observe(last.value))
+    return replace(record, private=private)
+
+
+class IncrementalChessSession:
+    def __init__(self, *, evaluator, max_nodes=10000, k=2, seed=0, min_roots=256, workers=1):
+        if (not callable(evaluator) or type(max_nodes) is not int or max_nodes < 2
+                or type(k) is not int or k < 1 or type(seed) is not int
+                or type(min_roots) is not int or min_roots < 1
+                or type(workers) is not int or workers not in (1, 3)):
+            raise ValueError('Explicit evaluator and positive search bounds required')
+        self.evaluator, self.max_nodes, self.k = evaluator, max_nodes, k
+        self.seed, self.min_roots = seed, min_roots
+        self.saved, self.records, self.previous_value = None, {}, None
+        self.turn = 0
+        self.workers = workers
+
+    def _prepare(self, belief, rng):
+        old = self.saved
+        initial_value = None
+        if old is None:
+            # Initial GT-CFR blueprint: the public game's known start is one
+            # unexpanded evaluated node. This supplies a real initial estimate,
+            # including when our first turn follows an unknown opponent move.
+            from referee import FowBoard
+            initial_value = Fraction(self.evaluator(FowBoard(), belief.perspective))
+        nodes, evidence, policies, boundary, records = {}, {}, {}, {}, {}
+        groups, current = [], []
+        if old is not None:
+            source = old.snapshot
+            old_evidence = source.evidence_map()
+            current = [h for h, n in source.forest.indexed_nodes.items()
+                       if old_evidence[h][0] == belief.current_private
+                       and (n.role == 'us' or old.boundary_map().get(h) == 0)]
+            if current:
+                active = source.forest.descendants(source.forest.knowledge_set(current, self.k))
+                children = {e.child for h in active for e in source.forest.indexed_nodes[h].edges}
+                frontier = tuple(sorted(active-children))
+                groups.extend(partial_retained_root_groups(old, frontier))
+                nodes = {h: source.forest.indexed_nodes[h] for h in active}
+                evidence = {h: old_evidence[h] for h in active}
+                boundary = {h: p for h, p in old.boundary_actors if h in active}
+                needed = {(0 if n.role == 'us' else 1, n.infosets[0 if n.role == 'us' else 1])
+                          for n in nodes.values() if n.role in ('us', 'opponent')}
+                policies = {key: value for key, value in source.policy_map().items() if key in needed}
+                records = {h: self.records[h] for h in active}
+        # P is the exact set of possible COURSE STATES. Several historical paths
+        # can reach one state; newly sampled perfect-information roots need one
+        # representative. Retained histories are never deduplicated or capped.
+        pool = {}
+        for record in sorted(belief.histories, key=lambda h: h.history):
+            pool.setdefault(state_key(record), record)
+        represented = {state_key(records[h]) for h in current}
+        candidates = [pool[key] for key in sorted(pool) if key not in represented]
+        need = max(0, min(self.min_roots, len(pool))-len(current))
+        sampled = rng.sample(candidates, min(need, len(candidates)))
+        for original in sampled:
+            record = _singleton(original) if old is not None or original.history != "start" else original
+            _validate_history(record, belief.perspective)
+            h = record.history
+            if h in nodes:
+                raise ValueError('Sampled root aliases a retained history')
+            value = Fraction(self.evaluator(record.board(), belief.perspective))
+            if not -1 <= value <= 1:
+                raise ValueError('Root evaluator must be bounded')
+            info = tuple(_infoset(p, record.private[p]) for p in (0, 1))
+            nodes[h] = HistoryNode(h, record.fen, info, 'leaf', value_us=value)
+            evidence[h], boundary[h], records[h] = record.private, 0, record
+            current.append(h)
+            alternate = new_root_alternate_us(value, self.previous_value if old is not None else initial_value)
+            groups.append(RootGroup(info[1], (h,), ((h, Fraction(1)),), alternate,
+                Fraction(1), ('C.1 new singleton: leaf/previous-search expectation minimum' if old is not None
+                              else 'initial one-leaf public-start blueprint: leaf/start-evaluation minimum')))
+        if not current:
+            raise ValueError('No current roots were retained or sampled')
+        if len(nodes) > self.max_nodes:
+            raise ResourceLimit('Retained model exceeds search bound; no histories were discarded')
+        alpha = dict(resolve_distribution(groups).alpha)
+        weights = {h: alpha[g.infoset]*p for g in groups for h, p in g.chance}
+        snapshot = freeze_blueprint(HistoryForest(tuple(nodes.values())), weights,
+            policies, evidence, version='turn-%s' % self.turn,
+            objective='course-fow/sequential-growing-continuation')
+        return PartialBlueprint(snapshot, boundary), tuple(groups), tuple(sorted(current)), records, len(sampled), len(pool)
+
+    def choose(self, belief, legal_actions, *, iterations=100, budget_seconds=None):
+        if type(iterations) is not int or iterations < 1:
+            raise ValueError('Positive solver iteration limit required')
+        if budget_seconds is not None and (isinstance(budget_seconds, bool)
+                or not isinstance(budget_seconds, (int, float))
+                or not 0 < budget_seconds < float('inf')):
+            raise ValueError('Positive finite wall-clock budget required')
+        legal_actions = tuple(legal_actions)
+        total_started = time.monotonic()
+        started = time.monotonic_ns()
+        seed = self.seed+self.turn
+        rng = random.Random(seed)
+        partial, groups, current, records, sampled, possible = self._prepare(belief, rng)
+        provider = ChessExpander(records, self.evaluator, belief.perspective)
+        shared = None if not groups else SharedContinuation(partial.snapshot, groups)
+        native = NativeGrowingSearch(partial if shared is None else shared,
+            partial.boundary_actors, provider, seed=seed, max_nodes=self.max_nodes,
+            plain=shared is None)
+        info = _infoset(0, belief.current_private)
+        if not any(n.role == 'us' and n.infosets[0] == info for n in native.nodes.values()):
+            native.expand_history(current[0], initial=True)
+        controller, timed = None, []
+        revision = -1
+        resource_limited = False
+        pool = None
+        worker_status = {}
+        if self.workers == 3:
+            factory = getattr(self.evaluator, 'peer', None)
+            if not callable(factory) or budget_seconds is None:
+                raise ValueError('Concurrent search requires evaluator peers and an explicit wall budget')
+            from analysis.obscuro_workers import GrowingWorkers
+            pool = GrowingWorkers(native, factory, belief.perspective,
+                deadline=started/10**9+float(budget_seconds), budget_seconds=budget_seconds,
+                max_iterations=max(iterations*100, 1000))
+        receipt = None
+        joined = False
+
+        def solve_once():
+            nonlocal controller, revision, receipt
+            with pool.lock if pool is not None else nullcontext():
+                receipt = native.step()
+                if shared is not None:
+                    if revision != native.revision:
+                        captured = native.snapshot()
+                        if controller is None:
+                            controller = GrowingGadgetSearch(SharedContinuation(captured.snapshot, groups), captured.boundary_actors)
+                        else:
+                            controller.rebind(captured)
+                        revision = native.revision
+                    step = controller.step(receipt.resolve_enter, receipt.maxmargin_policy,
+                                           current_policy=receipt.policy)
+                    timed.append(TimedStep(step, Fraction(time.monotonic_ns()-started, 10**9)))
+            if pool is not None:
+                pool.notify_solver()
+
+        with pool if pool is not None else nullcontext():
+            try:
+                for i in range(iterations):
+                    if pool is not None and not joined and time.monotonic() >= pool.expand_until:
+                        worker_status = pool.stop_and_join()
+                        joined = True
+                    solve_once()
+                    elapsed = Fraction(time.monotonic_ns()-started, 10**9)
+                    if i+1 == iterations or (budget_seconds is not None and elapsed >= Fraction(str(budget_seconds))):
+                        break
+                    if pool is None:
+                        try:
+                            native.expand_next()
+                        except ResourceLimit:
+                            resource_limited = True
+            finally:
+                if pool is not None:
+                    worker_status = pool.stop_and_join()
+            if pool is not None and not joined:
+                # In-flight evaluation may have published after the last pass.
+                # Finish with a coherent solver iterate on the final fixed tree.
+                solve_once()
+        if pool is not None:
+            resource_limited = bool(worker_status['node_limit'])
+        final = native.snapshot()
+        if shared is None:
+            current_policy = receipt.policy[(0, info)]
+            move = min(current_policy, key=lambda a: (-current_policy[a], a))
+            if move not in legal_actions:
+                raise ValueError('Initial native proposal is not executable')
+            trace = dict(mode='initial-game', proposal=move, committed=move,
+                         policy={a: str(p) for a, p in current_policy.items()})
+            mode = 'initial-game'
+            # The first finite game uses an explicit uniform uncertainty prior.
+            # Capture that opponent-root prior separately from within-J chance;
+            # it is initialization, not a reconstruction of an unseen strategy.
+            by_j = {}
+            for h, w in final.snapshot.root_weights:
+                j = final.snapshot.forest.indexed_nodes[h].infosets[1]
+                by_j[j] = by_j.get(j, Fraction(0))+w
+            prefix = {h: Reach(w/by_j[final.snapshot.forest.indexed_nodes[h].infosets[1]],
+                              Fraction(1), by_j[final.snapshot.forest.indexed_nodes[h].infosets[1]])
+                      for h, w in final.snapshot.root_weights}
+            final = PartialBlueprint(final.snapshot, final.boundary_actors,
+                PrefixReach(prefix, provenance='explicit initial finite-game uniform uncertainty prior'))
+        else:
+            budget = timed[-1].elapsed_seconds if budget_seconds is None else Fraction(str(budget_seconds))
+            trace = commit_last(controller, controller.continuation, info, timed,
+                budget_seconds=budget, legal_actions=legal_actions, seed=seed,
+                current_histories=current, allow_final_overrun=True, max_final_overrun_passes=2 if pool is not None else 1)
+            move, mode = trace.committed, trace.mode
+            q = dict(zip((g.infoset for g in groups), native.root_weights()))
+            prefix = {h: Reach(p, Fraction(1), q[g.infoset]) for g in groups for h, p in g.chance}
+            final = PartialBlueprint(final.snapshot, final.boundary_actors,
+                PrefixReach(prefix, provenance='actual post-iterate native blended opponent root weights'))
+        evaluation = evaluate_partial(final)
+        reach = final.root_reach_map()
+        entered_mass = sum(r.chance*r.us*r.opponent for r in reach.values())
+        if entered_mass <= 0:
+            raise ValueError('Previous-search expectation needs positive continuation entry mass')
+        # C.1 refers to the expected value of the previous search. Use its raw
+        # continuation profile under actual root weights, conditional on entry,
+        # rather than a shifted Maxmargin objective or an undefined current-I CFV.
+        value = evaluation.root_value_us/entered_mass
+        # Publish only after all semantic/legality checks succeed.
+        self.saved, self.records, self.previous_value = final, dict(native.records), value
+        self.turn += 1
+        self.last_search_status = dict(sampled_roots=sampled, possible_states=possible,
+            search_resource_limited=resource_limited, workers=self.workers,
+            worker_status=worker_status,
+            previous_value_definition='raw previous continuation expectation conditional on entry',
+            previous_expected_value=str(value),
+            current_infoset_conditional_value=str(evaluation.infoset_map()[(0, info)].conditional_us))
+        if isinstance(trace, dict):
+            trace.update(self.last_search_status)
+        return LiveResult(move, mode, native.iteration, len(belief.histories),
+            native.nodecount, len(native.active), belief.exactness, trace,
+            time.monotonic()-total_started, Fraction(time.monotonic_ns()-started, 10**9))

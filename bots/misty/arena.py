@@ -74,7 +74,7 @@ def misty_observation(view, previous, side, opponent_moved, last_move):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", default="v1.6", choices=PROFILES)
+    parser.add_argument("--profile", default="v1.6", choices=tuple(PROFILES) + ("obscuro-repro",))
     parser.add_argument("--budget", type=float, required=True)
     parser.add_argument(
         "--belief-cap", required=True,
@@ -88,8 +88,28 @@ def main():
     parser.add_argument("--fallback-checkpoint", type=Path)
     parser.add_argument("--value-checkpoint", type=Path)
     parser.add_argument("--value-weight", type=float, default=0.5)
+    parser.add_argument("--repro-workers", type=int, choices=(1, 3), default=3)
+    parser.add_argument("--repro-evaluator-fallback", choices=("error", "material"), default="error")
+    parser.add_argument("--repro-max-nodes", type=int, default=2000000)
     args = parser.parse_args()
     require_native()
+    if args.profile == "obscuro-repro":
+        if args.tuning_config or args.fallback_checkpoint or args.value_checkpoint:
+            parser.error("obscuro-repro uses its paper search/evaluator, without learned or tuning overrides")
+        import fow_rust
+        missing = [name for name in ("add_chance_node", "equilibrium_pass_frozen", "promote_node")
+                   if not hasattr(fow_rust.EqEngine, name)]
+        if missing:
+            parser.error("Rebuild the integrated Rust extension; missing: " + ", ".join(missing))
+        from bots.obscuro_native.arena import main as run_reproduction
+        stockfish = os.environ.get("FOW_STOCKFISH", str(ROOT / "out/external/stockfish14/src/stockfish"))
+        telemetry = args.telemetry or str(ROOT / "out/obscuro/repro" / (str(os.getpid()) + ".jsonl"))
+        state_limit = args.belief_cap if args.belief_cap is not None else int(os.environ.get("FOW_BELIEF_EXACT_LIMIT", "100000"))
+        return run_reproduction([
+            "--stockfish", stockfish, "--seed", str(args.seed), "--search-seconds", str(args.budget),
+            "--workers", str(args.repro_workers), "--max-states", str(state_limit),
+            "--max-nodes", str(args.repro_max_nodes), "--evaluator-fallback", args.repro_evaluator_fallback,
+            "--telemetry", telemetry])
     if args.value_checkpoint and not 0 < args.value_weight <= 1:
         parser.error("The learned value weight must be in (0, 1]")
     if sys.stdin.readline().strip() != "fow":

@@ -15,6 +15,8 @@
 # Include Misty's manifests, lock, licenses, runtime data and test fixtures.
 + /vendor/misty/***
 + /.AGENTS/***
++ /docs/papers/obscuro_paper.pdf
++ /docs/obscuro_p0_manifest.json
 - .*/
 + */
 + *.py

@@ -2138,6 +2138,8 @@ struct EqNode {
     infoset: u32,
     child_keys: Vec<u32>,
     child_nodes: Vec<u32>,
+    /// Exact exogenous choice; never optimized as a strategic infoset.
+    chance: Option<Vec<f64>>,
     /// WS2 (slice 1): the node's truth board, packed. None for nodes built by the
     /// Python mirror (which doesn't pass a board yet); Some for nodes the Rust
     /// tree builds itself (roots from PEnumState, and — later — expanded
@@ -2237,7 +2239,9 @@ struct EqInfoset {
     last_cf_reach: f64,
     own_reach: f64,
     stamp: u64,
-    /// Regret was seeded at expansion (`seed_expansion`).
+    /// Solver initialized by expansion, explicit seed or an optimizer update.
+    /// Shared by seed_expansion(local=true) and seed_expansion_once; cleared by
+    /// optimizer reset/remap independently of retained PUCT action maps.
     seeded: bool,
 }
 
@@ -2425,6 +2429,11 @@ fn eq_traverse(
         let v = nodes[nid].leaf_value;
         return if traverser_white == perspective_white { v } else { -v };
     }
+    if let Some(probabilities) = &nodes[nid].chance {
+        let chosen = eq_sample(probabilities, rng);
+        return eq_traverse(nodes, infosets, rng, nodes[nid].child_nodes[chosen],
+            traverser_white, perspective_white, full_cfv_backprop, reach_weight);
+    }
     let iset = nodes[nid].infoset as usize;
     let to_move_white = nodes[nid].to_move_white;
     // strategy from the CURRENT regrets (before this visit's update).
@@ -2454,6 +2463,7 @@ fn eq_traverse(
         // leaf selection / expansion still cover every world and the read-out values
         // are undistorted — only the strategy (regret) carries the gadget weight.
         let im = &mut infosets[iset];
+        im.seeded = true;
         for i in 0..n {
             let k = nodes[nid].child_keys[i];
             let av = action_values[i];
@@ -2522,6 +2532,7 @@ fn eq_traverse(
 fn eq_traverse_cf(
     nodes: &[EqNode],
     infosets: &mut [EqInfoset],
+    scope: Option<&FxHashSet<u32>>,
     touched: &mut Vec<u32>,
     node_id: u32,
     traverser_white: bool,
@@ -2535,9 +2546,19 @@ fn eq_traverse_cf(
         let tw = nodes[nid].terminal_val_white;
         return if traverser_white { tw } else { -tw };
     }
-    if nodes[nid].child_nodes.is_empty() {
+    if nodes[nid].child_nodes.is_empty() || scope.is_some_and(|s| !s.contains(&node_id)) {
         let v = nodes[nid].leaf_value;
         return if traverser_white == perspective_white { v } else { -v };
+    }
+    if let Some(probabilities) = &nodes[nid].chance {
+        let mut value = 0.0;
+        for (&child, &probability) in nodes[nid].child_nodes.iter().zip(probabilities) {
+            if prune_zero_reach && probability == 0.0 { continue; }
+            value += probability * eq_traverse_cf(nodes, infosets, scope, touched,
+                child, traverser_white, perspective_white, cf_reach * probability,
+                own_reach, prune_zero_reach);
+        }
+        return value;
     }
     let iset = nodes[nid].infoset;
     let keys = &nodes[nid].child_keys;
@@ -2549,7 +2570,7 @@ fn eq_traverse_cf(
         let mut action_values = vec![0.0f64; n];
         for i in 0..n {
             action_values[i] = eq_traverse_cf(
-                nodes, infosets, touched, nodes[nid].child_nodes[i],
+                nodes, infosets, scope, touched, nodes[nid].child_nodes[i],
                 traverser_white, perspective_white, cf_reach, own_reach * strategy[i],
                 prune_zero_reach,
             );
@@ -2587,7 +2608,7 @@ fn eq_traverse_cf(
                 continue;
             }
             let child_value = eq_traverse_cf(
-                nodes, infosets, touched, nodes[nid].child_nodes[i],
+                nodes, infosets, scope, touched, nodes[nid].child_nodes[i],
                 traverser_white, perspective_white, cf_reach * strategy[i], own_reach,
                 prune_zero_reach,
             );
@@ -2601,80 +2622,79 @@ fn eq_traverse_cf(
     }
 }
 
-/// MERGED single-walk PCFR+ traversal (full-CFV only): updates BOTH players'
-/// regrets in ONE post-order walk, instead of the two separate `eq_traverse`
-/// walks (one per traverser). Returns the node value in WHITE POV.
-///
-/// At every internal node it recurses ALL children (full-width — no sampling, no
-/// RNG) and updates the regret of the node's to-move player. White's action
-/// values are the children's white-POV values directly; black's are negated
-/// (zero-sum), so the regret delta is `sign * (child_white - node_value_white)`
-/// with `sign = +1` for white-to-move, `-1` for black.
-///
-/// NOT byte-identical to the two-pass `equilibrium_pass_with(.., true)`: the two
-/// passes use different-vintage opponent strategies (pass A sees the opponent's
-/// pre-iter regret; pass B sees A's just-updated regret), a barrier a single
-/// interleaved walk can't reproduce. This is a DIFFERENT (still valid) CFR update
-/// scheme — same equilibrium in the limit, different per-iterate values — so it's
-/// flag-gated (default off) and validated by STRENGTH (gadget defence + bakeoff),
-/// not byte-parity. ~2x fewer node visits than the two-pass full-CFV path.
-fn eq_traverse_merged(
-    nodes: &[EqNode],
-    infosets: &mut [EqInfoset],
-    node_id: u32,
-    perspective_white: bool,
-    // Gadget world-weight (Resolve follow/exit): scales ONLY the PERSPECTIVE
-    // player's regret update — in the two-pass weighted scheme the perspective
-    // traverser carries the weight and the opponent pass runs at 1.0, so the
-    // merged walk mirrors that split per to-move player. 1.0 = unweighted
-    // (byte-identical to the pre-weight merged pass; `r * 1.0 == r` in IEEE).
-    reach_weight: f64,
+/// Frozen-profile full-CFV pass. Each history contributes opponent/chance
+/// reach times its action advantage, accumulated BEFORE a single RM+ update at
+/// each shared infoset. PUCT values remain unweighted history samples; they are
+/// deliberately not CFVs. Legacy sampled traversal above is unchanged.
+#[derive(Default)]
+struct EqContribution {
+    visits: u64,
+    actions: FxHashMap<u32, ActionStats>,
+}
+
+fn eq_collect_frozen(
+    nodes: &[EqNode], infosets: &[EqInfoset], scope: Option<&FxHashSet<u32>>,
+    node_id: u32, traverser_white: bool, perspective_white: bool,
+    cf_reach: f64, contributions: &mut FxHashMap<usize, EqContribution>,
 ) -> f64 {
-    let nid = node_id as usize;
-    if nodes[nid].is_terminal {
-        return nodes[nid].terminal_val_white; // already white POV
+    // Unvisited zero-counterfactual-reach branches must not reset a predictor
+    // with an artificial zero update (paper Figure 11, lines 10-13).
+    if cf_reach == 0.0 { return 0.0; }
+    let node = &nodes[node_id as usize];
+    if node.is_terminal {
+        return if traverser_white { node.terminal_val_white } else { -node.terminal_val_white };
     }
-    if nodes[nid].child_nodes.is_empty() {
-        // leaf_value is stored in perspective POV; convert to white POV.
-        let v = nodes[nid].leaf_value;
-        return if perspective_white { v } else { -v };
+    if node.child_nodes.is_empty() || scope.is_some_and(|s| !s.contains(&node_id)) {
+        return if traverser_white == perspective_white { node.leaf_value } else { -node.leaf_value };
     }
-    let iset = nodes[nid].infoset as usize;
-    let to_move_white = nodes[nid].to_move_white;
-    let keys = &nodes[nid].child_keys;
-    let strategy = eq_current_strategy(&infosets[iset], keys);
-    infosets[iset].visits += 1;
-    let n = nodes[nid].child_nodes.len();
-    let mut child_white = vec![0.0f64; n];
-    for i in 0..n {
-        let child = nodes[nid].child_nodes[i];
-        child_white[i] =
-            eq_traverse_merged(nodes, infosets, child, perspective_white, reach_weight);
+    if let Some(probabilities) = &node.chance {
+        return node.child_nodes.iter().zip(probabilities).map(|(&child, &p)| {
+            p * eq_collect_frozen(nodes, infosets, scope, child, traverser_white,
+                                 perspective_white, cf_reach * p, contributions)
+        }).sum();
     }
-    let mut node_value_white = 0.0f64;
-    for i in 0..n {
-        node_value_white += strategy[i] * child_white[i];
-    }
-    // Regret update for the to-move player, in that player's POV. The gadget
-    // weight applies only when the PERSPECTIVE player is to move (see param
-    // comment); bookkeeping (visits/value sums) stays unweighted, mirroring
-    // eq_traverse.
-    let sign = if to_move_white { 1.0 } else { -1.0 };
-    let w = if to_move_white == perspective_white { reach_weight } else { 1.0 };
-    let im = &mut infosets[iset];
-    for i in 0..n {
-        let k = nodes[nid].child_keys[i];
-        let av = sign * child_white[i]; // action value in to-move POV
-        let r = sign * (child_white[i] - node_value_white) * w; // av - node_value(to-move POV)
-        let stats = im.actions.entry(k).or_default();
-        stats.regret = (stats.regret + r).max(0.0);
-        stats.last_regret = r;
+    let iset = node.infoset as usize;
+    let strategy = eq_current_strategy(&infosets[iset], &node.child_keys);
+    let own = node.to_move_white == traverser_white;
+    let values: Vec<f64> = node.child_nodes.iter().enumerate().map(|(i, &child)| {
+        eq_collect_frozen(nodes, infosets, scope, child, traverser_white,
+                          perspective_white, if own { cf_reach } else { cf_reach * strategy[i] },
+                          contributions)
+    }).collect();
+    let value: f64 = strategy.iter().zip(&values).map(|(p, v)| p * v).sum();
+    let contribution = contributions.entry(iset).or_default();
+    contribution.visits += 1;
+    for (i, &key) in node.child_keys.iter().enumerate() {
+        let stats = contribution.actions.entry(key).or_default();
         stats.last_strategy = strategy[i];
-        stats.visit_count += 1;
-        stats.value_sum += av;
-        stats.value_sq_sum += av * av;
+        if own {
+            stats.last_regret += cf_reach * (values[i] - value);
+            stats.visit_count += 1;
+            stats.value_sum += values[i];
+            stats.value_sq_sum += values[i] * values[i];
+        }
     }
-    node_value_white
+    value
+}
+
+fn eq_apply_frozen(infosets: &mut [EqInfoset], contributions: FxHashMap<usize, EqContribution>, update_white: bool, owners: &FxHashMap<usize, bool>) {
+    for (iset, contribution) in contributions {
+        let im = &mut infosets[iset];
+        im.visits += contribution.visits;
+        for (key, delta) in contribution.actions {
+            let stats = im.actions.entry(key).or_default();
+            stats.last_strategy = delta.last_strategy;
+            if owners[&iset] == update_white {
+                im.seeded = true;
+                im.owner_white = Some(update_white);
+                stats.regret = (stats.regret + delta.last_regret).max(0.0);
+                stats.last_regret = delta.last_regret;
+                stats.visit_count += delta.visit_count;
+                stats.value_sum += delta.value_sum;
+                stats.value_sq_sum += delta.value_sq_sum;
+            }
+        }
+    }
 }
 
 /// Read-only value of a node under the CURRENT strategy profile of both
@@ -2684,22 +2704,148 @@ fn eq_traverse_merged(
 /// returns the value in the PERSPECTIVE player's POV. Used by the Resolve
 /// gadget to read per-world action values after the solve (see
 /// docs/engine/gadget-mvp-build-notes-2026-05-28.md, Slice 1).
-fn eq_eval(nodes: &[EqNode], infosets: &[EqInfoset], node_id: u32, perspective_white: bool) -> f64 {
+fn eq_eval(nodes: &[EqNode], infosets: &[EqInfoset], scope: Option<&FxHashSet<u32>>, node_id: u32, perspective_white: bool) -> f64 {
     let node = &nodes[node_id as usize];
     if node.is_terminal {
         let tw = node.terminal_val_white;
         return if perspective_white { tw } else { -tw };
     }
-    if node.child_nodes.is_empty() {
+    if node.child_nodes.is_empty() || scope.is_some_and(|s| !s.contains(&node_id)) {
         // Leaf value is already stored in the perspective player's POV.
         return node.leaf_value;
     }
-    let strategy = eq_current_strategy(&infosets[node.infoset as usize], &node.child_keys);
+    let strategy = match &node.chance {
+        Some(probabilities) => probabilities.clone(),
+        None => eq_current_strategy(&infosets[node.infoset as usize], &node.child_keys),
+    };
     let mut value = 0.0f64;
     for (i, &child) in node.child_nodes.iter().enumerate() {
-        value += strategy[i] * eq_eval(nodes, infosets, child, perspective_white);
+        value += strategy[i] * eq_eval(nodes, infosets, scope, child, perspective_white);
     }
     value
+}
+
+impl EqEngine {
+    fn seed_expansion_inner(
+        &mut self,
+        parent_id: u32,
+        values: Vec<f64>,
+        perspective_white: bool,
+        only_if_new: bool,
+    ) -> PyResult<()> {
+        let (infoset, keys, children, to_move_white) = {
+            let p = self.nodes.get(parent_id as usize).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!("seed_expansion: no node {parent_id}"))
+            })?;
+            (p.infoset, p.child_keys.clone(), p.child_nodes.clone(), p.to_move_white)
+        };
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err(pyo3::exceptions::PyValueError::new_err("Expansion values must be finite"));
+        }
+        if values.len() != children.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "seed_expansion: {} values for {} children",
+                values.len(),
+                children.len()
+            )));
+        }
+        if children.is_empty() {
+            return Ok(());
+        }
+        let initialized = self.infosets[infoset as usize].seeded;
+        if only_if_new && initialized {
+            let mut previous: Vec<u32> = self.infosets[infoset as usize].actions.keys().copied().collect();
+            let mut current = keys.clone();
+            previous.sort_unstable(); current.sort_unstable();
+            if previous != current {
+                return Err(pyo3::exceptions::PyValueError::new_err("Initialized infoset has inconsistent expansion action set"));
+            }
+        }
+        for (i, &cid) in children.iter().enumerate() {
+            self.nodes[cid as usize].leaf_value = values[i];
+        }
+        // Leaf evaluations belong to each new history; optimizer state belongs
+        // to the infoset and is initialized only at its FIRST expansion (C.5).
+        if only_if_new && initialized { return Ok(()); }
+        // best child: maximize if parent is the perspective player to move, else
+        // minimize. Strict comparison => first index on ties (matches Python max/min).
+        let maximize = to_move_white == perspective_white;
+        let mut best_i = 0usize;
+        for i in 1..values.len() {
+            let better = if maximize { values[i] > values[best_i] } else { values[i] < values[best_i] };
+            if better {
+                best_i = i;
+            }
+        }
+        let iset = &mut self.infosets[infoset as usize];
+        iset.seeded = true;
+        for (i, &k) in keys.iter().enumerate() {
+            iset.actions.entry(k).or_default().regret = if i == best_i { 1.0 } else { 0.0 };
+        }
+        Ok(())
+    }
+
+    fn validate_frozen(&self, roots: &[u32], weights: &[f64]) -> PyResult<FxHashMap<usize, bool>> {
+        use pyo3::exceptions::PyValueError;
+        if roots.len() != weights.len() || roots.is_empty() || weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
+            return Err(PyValueError::new_err("Nonempty roots require matching finite nonnegative weights"));
+        }
+        // DFS colors reject cycles while allowing shared immutable subtrees.
+        let mut colors = vec![0u8; self.nodes.len()];
+        let mut shapes: FxHashMap<usize, (bool, Vec<u32>)> = FxHashMap::default();
+        fn visit(engine: &EqEngine, id: u32, colors: &mut [u8], shapes: &mut FxHashMap<usize, (bool, Vec<u32>)>) -> PyResult<()> {
+            let i = id as usize;
+            if i >= engine.nodes.len() { return Err(PyValueError::new_err("Root/child outside tree")); }
+            if colors[i] == 1 { return Err(PyValueError::new_err("Cyclic game graph")); }
+            if colors[i] == 2 { return Ok(()); }
+            colors[i] = 1;
+            let node = &engine.nodes[i];
+            if !node.leaf_value.is_finite() || !node.terminal_val_white.is_finite() {
+                return Err(PyValueError::new_err("Game values must be finite"));
+            }
+            if !node.is_terminal && !node.child_nodes.is_empty() && !engine.kluss_keep.as_ref().is_some_and(|s| !s.contains(&id)) {
+                if let Some(probabilities) = &node.chance {
+                    if probabilities.len() != node.child_nodes.len()
+                        || probabilities.iter().any(|p| !p.is_finite() || *p < 0.0)
+                        || (probabilities.iter().sum::<f64>() - 1.0).abs() > 1e-12 {
+                        return Err(PyValueError::new_err("Chance probabilities/children are inconsistent"));
+                    }
+                } else {
+                    let mut keys = node.child_keys.clone(); keys.sort_unstable();
+                    if keys.len() != node.child_nodes.len() || keys.windows(2).any(|p| p[0] == p[1]) { return Err(PyValueError::new_err("Invalid action identities")); }
+                    if let Some((owner, previous)) = shapes.get(&(node.infoset as usize)) {
+                        if *owner != node.to_move_white || *previous != keys { return Err(PyValueError::new_err("Shared infoset has inconsistent owner/action set")); }
+                    } else { shapes.insert(node.infoset as usize, (node.to_move_white, keys)); }
+                }
+                for &child in &node.child_nodes { visit(engine, child, colors, shapes)?; }
+            }
+            colors[i] = 2;
+            Ok(())
+        }
+        for &root in roots { visit(self, root, &mut colors, &mut shapes)?; }
+        Ok(shapes.into_iter().map(|(i, (owner, _))| (i, owner)).collect())
+    }
+
+    fn collect_pass(&self, roots: &[u32], perspective_white: bool, traverser_white: bool, weights: &[f64]) -> (Vec<f64>, FxHashMap<usize, EqContribution>) {
+        let mut contributions = FxHashMap::default();
+        let mut values = vec![0.0; roots.len()];
+        // Canonical accumulation order makes permutation of root/weight pairs
+        // deterministic, including floating-point summation order.
+        let mut order: Vec<usize> = (0..roots.len()).collect();
+        order.sort_by_key(|&i| roots[i]);
+        for i in order {
+            values[i] = if weights[i] == 0.0 {
+                // Fused callers still need the frozen root value even when its
+                // update weight is zero; evaluate read-only without touching the
+                // unvisited infosets' regrets, predictor or diagnostics.
+                let value = eq_eval(&self.nodes, &self.infosets, self.kluss_keep.as_ref(), roots[i], perspective_white);
+                if traverser_white == perspective_white { value } else { -value }
+            } else {
+                eq_collect_frozen(&self.nodes, &self.infosets, self.kluss_keep.as_ref(), roots[i], traverser_white, perspective_white, weights[i], &mut contributions)
+            };
+        }
+        (values, contributions)
+    }
 }
 
 impl EqEngine {
@@ -2711,13 +2857,7 @@ impl EqEngine {
         root_weights: Vec<f64>,
         prune_zero_reach: bool,
     ) -> PyResult<()> {
-        if root_weights.len() != root_ids.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "equilibrium_pass_cf: {} weights for {} roots",
-                root_weights.len(),
-                root_ids.len()
-            )));
-        }
+        let owners = self.validate_frozen(&root_ids, &root_weights)?;
         let mut touched: Vec<u32> = Vec::new();
         self.cf_iter += 1;
         let t = self.cf_iter;
@@ -2728,7 +2868,7 @@ impl EqEngine {
                     continue;
                 }
                 eq_traverse_cf(
-                    &self.nodes, &mut self.infosets, &mut touched,
+                    &self.nodes, &mut self.infosets, self.kluss_keep.as_ref(), &mut touched,
                     r, traverser, perspective_white, w, 1.0, prune_zero_reach,
                 );
             }
@@ -2736,6 +2876,7 @@ impl EqEngine {
             // node visited this pass has zero counterfactual reach, so r = 0.
             for &iset in &touched {
                 let is = &mut self.infosets[iset as usize];
+                is.seeded = true;
                 is.last_cf_reach = is.cf_reach_acc;
                 is.cf_reach_acc = 0.0;
                 is.stamp = t;
@@ -2751,8 +2892,10 @@ impl EqEngine {
                 }
             }
             if prune_zero_reach {
-                for is in self.infosets.iter_mut() {
-                    if is.owner_white == Some(traverser) && !is.touched {
+                for (id, is) in self.infosets.iter_mut().enumerate() {
+                    // Scope-excluded infosets are outside this solved game.
+                    // Only reset zero-update predictors in the active game.
+                    if owners.get(&id) == Some(&traverser) && !is.touched {
                         for stats in is.actions.values_mut() {
                             stats.last_regret = 0.0;
                         }
@@ -3069,12 +3212,63 @@ impl EqEngine {
             infoset,
             child_keys: Vec::new(),
             child_nodes: Vec::new(),
+            chance: None,
             pos: None,
             // Mirror path (Python owns interning) — histories unused here.
             hist_white: 0,
             hist_black: 0,
         });
         id
+    }
+
+    /// Register a fixed chance choice; children must already exist. Its
+    /// probabilities contribute to both players' counterfactual reach.
+    fn add_chance_node(&mut self, probabilities: Vec<f64>, child_ids: Vec<u32>) -> PyResult<u32> {
+        if probabilities.is_empty() || probabilities.len() != child_ids.len()
+            || probabilities.iter().any(|p| !p.is_finite() || *p < 0.0)
+            || (probabilities.iter().sum::<f64>() - 1.0).abs() > 1e-12
+            || child_ids.iter().any(|&id| id as usize >= self.nodes.len()) {
+            return Err(pyo3::exceptions::PyValueError::new_err("Chance needs existing children and finite probabilities summing to one"));
+        }
+        let id = self.nodes.len() as u32;
+        self.nodes.push(EqNode { to_move_white: true, is_terminal: false, leaf_value: 0.0,
+            terminal_val_white: 0.0, infoset: 0, child_keys: Vec::new(),
+            child_nodes: child_ids, chance: Some(probabilities), pos: None,
+            hist_white: 0, hist_black: 0 });
+        Ok(id)
+    }
+
+    /// Explicit solved-game scope. Omitted nodes become stored-value boundary
+    /// leaves; they contribute no visits or regrets. None uses the whole game.
+    fn set_solve_scope(&mut self, node_ids: Vec<u32>) -> PyResult<()> {
+        if node_ids.iter().any(|&id| id as usize >= self.nodes.len()) {
+            return Err(pyo3::exceptions::PyValueError::new_err("Scope node outside tree"));
+        }
+        self.kluss_keep = Some(node_ids.into_iter().collect());
+        // Disable incremental connectivity cache after caller-owned scope.
+        self.kluss_dist = None;
+        self.kluss_source_infoset = None;
+        Ok(())
+    }
+
+    /// One aggregate predictive RM+ traverser update. Values are from the frozen
+    /// pre-update profile, in traverser POV; leaf storage remains perspective POV.
+    fn equilibrium_pass_frozen(&mut self, root_ids: Vec<u32>, perspective_white: bool, traverser_white: bool, root_weights: Vec<f64>) -> PyResult<Vec<f64>> {
+        let owners = self.validate_frozen(&root_ids, &root_weights)?;
+        let (values, contributions) = self.collect_pass(&root_ids, perspective_white, traverser_white, &root_weights);
+        eq_apply_frozen(&mut self.infosets, contributions, traverser_white, &owners);
+        Ok(values)
+    }
+
+    /// Alternating passes with explicitly supplied outside/chance reach for
+    /// BOTH players. Unlike the legacy gadget helper, no side is implicitly
+    /// assigned unweighted roots.
+    fn equilibrium_pass_reach(&mut self, root_ids: Vec<u32>, perspective_white: bool, perspective_weights: Vec<f64>, opponent_weights: Vec<f64>) -> PyResult<()> {
+        self.validate_frozen(&root_ids, &perspective_weights)?;
+        self.validate_frozen(&root_ids, &opponent_weights)?;
+        self.equilibrium_pass_frozen(root_ids.clone(), perspective_white, perspective_white, perspective_weights)?;
+        self.equilibrium_pass_frozen(root_ids, perspective_white, !perspective_white, opponent_weights)?;
+        Ok(())
     }
 
     // ---- WS2 slice 1: Rust tree holds the board + builds roots ----
@@ -3131,6 +3325,7 @@ impl EqEngine {
             infoset,
             child_keys: Vec::new(),
             child_nodes: Vec::new(),
+            chance: None,
             pos: Some(pos),
             hist_white: 0,
             hist_black: 0,
@@ -3171,6 +3366,9 @@ impl EqEngine {
     fn select_leaf(&mut self, root_id: u32, exploring_white: bool) -> Option<u32> {
         let mut node_id = root_id;
         loop {
+            if self.kluss_keep.as_ref().is_some_and(|s| !s.contains(&node_id)) {
+                return None;
+            }
             let (is_terminal, leaf, infoset, to_move_white, keys, children) = {
                 let node = self.nodes.get(node_id as usize)?;
                 (
@@ -3205,6 +3403,15 @@ impl EqEngine {
             };
             if kept_indices.is_empty() {
                 return None;
+            }
+            if let Some(probabilities) = &self.nodes[node_id as usize].chance {
+                let probabilities: Vec<f64> = kept_indices.iter().map(|&i| probabilities[i]).collect();
+                let total: f64 = probabilities.iter().sum();
+                if total <= 0.0 { return None; }
+                let normalized: Vec<f64> = probabilities.iter().map(|p| p / total).collect();
+                let chosen = eq_sample(&normalized, &mut self.sel_rng);
+                node_id = children[kept_indices[chosen]];
+                continue;
             }
             let kept_keys: Vec<u32> = kept_indices.iter().map(|&i| keys[i]).collect();
             let strategy = eq_current_strategy(&self.infosets[infoset as usize], &kept_keys);
@@ -3357,25 +3564,18 @@ impl EqEngine {
     /// world `j`, the input the gadget caps against the blueprint baseline.
     /// Does not mutate the tree (uses `eq_eval`), so it's safe to call after
     /// the solve without affecting any subsequent pass.
-    fn root_child_values(
-        &self,
-        root_ids: Vec<u32>,
-        perspective_white: bool,
-    ) -> Vec<Vec<(u32, f64)>> {
-        root_ids
-            .iter()
-            .map(|&r| match self.nodes.get(r as usize) {
-                None => Vec::new(),
-                Some(node) => node
-                    .child_keys
-                    .iter()
-                    .zip(node.child_nodes.iter())
-                    .map(|(&k, &c)| {
-                        (k, eq_eval(&self.nodes, &self.infosets, c, perspective_white))
-                    })
-                    .collect(),
-            })
-            .collect()
+    fn root_child_values(&self, root_ids: Vec<u32>, perspective_white: bool) -> PyResult<Vec<Vec<(u32, f64)>>> {
+        if root_ids.is_empty() { return Ok(Vec::new()); }
+        self.validate_frozen(&root_ids, &vec![1.0; root_ids.len()])?;
+        Ok(root_ids.iter().map(|&r| {
+            let node = &self.nodes[r as usize];
+            if node.is_terminal || self.kluss_keep.as_ref().is_some_and(|s| !s.contains(&r)) {
+                return Vec::new();
+            }
+            node.child_keys.iter().zip(&node.child_nodes).map(|(&k, &c)|
+                (k, eq_eval(&self.nodes, &self.infosets, self.kluss_keep.as_ref(), c, perspective_white))
+            ).collect()
+        }).collect())
     }
 
     fn node_is_terminal(&self, node_id: u32) -> Option<bool> {
@@ -3406,55 +3606,16 @@ impl EqEngine {
     /// regret to all-weight-on-the-best-child (smart-regret init), mirroring
     /// expand_leaf: best = argmax leaf_value if the parent's to_move == perspective
     /// else argmin (first on ties).
-    /// `local=true` (App. C local initialisation, opt-in): seed regrets only at
-    /// an infoset that has not been seeded before, so expanding a second node
-    /// of an existing infoset does not overwrite the solver's regrets there.
     #[pyo3(signature = (parent_id, values, perspective_white, local=false))]
-    fn seed_expansion(
-        &mut self,
-        parent_id: u32,
-        values: Vec<f64>,
-        perspective_white: bool,
-        local: bool,
-    ) -> PyResult<()> {
-        let (infoset, keys, children, to_move_white) = {
-            let p = self.nodes.get(parent_id as usize).ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(format!("seed_expansion: no node {parent_id}"))
-            })?;
-            (p.infoset, p.child_keys.clone(), p.child_nodes.clone(), p.to_move_white)
-        };
-        if values.len() != children.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "seed_expansion: {} values for {} children",
-                values.len(),
-                children.len()
-            )));
-        }
-        if children.is_empty() {
-            return Ok(());
-        }
-        for (i, &cid) in children.iter().enumerate() {
-            self.nodes[cid as usize].leaf_value = values[i];
-        }
-        // best child: maximize if parent is the perspective player to move, else
-        // minimize. Strict comparison => first index on ties (matches Python max/min).
-        let maximize = to_move_white == perspective_white;
-        let mut best_i = 0usize;
-        for i in 1..values.len() {
-            let better = if maximize { values[i] > values[best_i] } else { values[i] < values[best_i] };
-            if better {
-                best_i = i;
-            }
-        }
-        let iset = &mut self.infosets[infoset as usize];
-        if local && iset.seeded {
-            return Ok(());
-        }
-        iset.seeded = true;
-        for (i, &k) in keys.iter().enumerate() {
-            iset.actions.entry(k).or_default().regret = if i == best_i { 1.0 } else { 0.0 };
-        }
-        Ok(())
+    fn seed_expansion(&mut self, parent_id: u32, values: Vec<f64>, perspective_white: bool, local: bool) -> PyResult<()> {
+        self.seed_expansion_inner(parent_id, values, perspective_white, local)
+    }
+
+    /// Paper C.5 initialization: evaluate every new world's children, but seed
+    /// its shared regret minimizer only once. Existing regrets, predictors and
+    /// PUCT history survive all subsequent expansions at that infoset.
+    fn seed_expansion_once(&mut self, parent_id: u32, values: Vec<f64>, perspective_white: bool) -> PyResult<()> {
+        self.seed_expansion_inner(parent_id, values, perspective_white, true)
     }
 
     /// A node's current leaf value (perspective POV). For equivalence-checking
@@ -3599,6 +3760,7 @@ impl EqEngine {
                 infoset,
                 child_keys: Vec::new(),
                 child_nodes: Vec::new(),
+            chance: None,
                 pos: Some(NodePos::Chess(pack(&next_setup))),
                 hist_white: child_hist_white,
                 hist_black: child_hist_black,
@@ -3622,16 +3784,130 @@ impl EqEngine {
     }
 
     /// Attach already-registered children to `parent` in registration order.
-    fn link_children(&mut self, parent: u32, keys: Vec<u32>, child_ids: Vec<u32>) {
+    fn link_children(&mut self, parent: u32, keys: Vec<u32>, child_ids: Vec<u32>) -> PyResult<()> {
+        if parent as usize >= self.nodes.len() || keys.len() != child_ids.len()
+            || child_ids.iter().any(|&id| id as usize >= self.nodes.len()) {
+            return Err(pyo3::exceptions::PyValueError::new_err("Invalid parent/child action topology"));
+        }
         let p = &mut self.nodes[parent as usize];
+        if p.chance.is_some() {
+            return Err(pyo3::exceptions::PyValueError::new_err("Chance children/probabilities are fixed at registration"));
+        }
         p.child_keys = keys;
         p.child_nodes = child_ids;
+        Ok(())
+    }
+
+    /// Promote a caller-owned boundary leaf to a strategic decision in place.
+    /// The native node id and every incoming edge remain unchanged. Validation
+    /// completes before any mutation; regret/predictor/PUCT state is never reset.
+    /// Explicit solve scopes are preserved: callers must include new children
+    /// themselves if they intentionally use a fixed scope rather than a fresh tree.
+    fn promote_node(&mut self, node_id: u32, to_move_white: bool, infoset: u32,
+                    keys: Vec<u32>, child_ids: Vec<u32>) -> PyResult<()> {
+        use pyo3::exceptions::PyValueError;
+        let index = node_id as usize;
+        if index >= self.nodes.len() {
+            return Err(PyValueError::new_err("Promotion target outside tree"));
+        }
+        let node = &self.nodes[index];
+        if node.is_terminal || node.chance.is_some() || !node.child_nodes.is_empty()
+            || !node.child_keys.is_empty() || node.pos.is_some() {
+            return Err(PyValueError::new_err("Promotion requires a caller-owned nonterminal unexpanded leaf"));
+        }
+        if !node.leaf_value.is_finite() || !node.terminal_val_white.is_finite() {
+            return Err(PyValueError::new_err("Promotion target values must be finite"));
+        }
+        let mut ordered_keys = keys.clone();
+        ordered_keys.sort_unstable();
+        if keys.is_empty() || keys.len() != child_ids.len()
+            || ordered_keys.windows(2).any(|p| p[0] == p[1]) {
+            return Err(PyValueError::new_err("Promotion needs nonempty distinct actions and one existing child per action"));
+        }
+        // An explicit promotion cannot reinterpret existing minimizer state.
+        // Check all registered decisions, including ones outside a current
+        // solve mask; removing a component does not change an infoset's meaning.
+        for existing in &self.nodes {
+            if !existing.is_terminal && existing.chance.is_none()
+                && !existing.child_nodes.is_empty() && existing.infoset == infoset {
+                let mut shape = existing.child_keys.clone(); shape.sort_unstable();
+                if existing.to_move_white != to_move_white || shape != ordered_keys {
+                    return Err(PyValueError::new_err("Promotion changes a shared infoset owner/action set"));
+                }
+            }
+        }
+        if let Some(existing) = self.infosets.get(infoset as usize) {
+            if existing.actions.keys().any(|key| ordered_keys.binary_search(key).is_err()) {
+                return Err(PyValueError::new_err("Promotion would reuse optimizer state for different actions"));
+            }
+        }
+        // Validate the candidate descendants independently of the current scope.
+        // A target reachable from any child creates a back-edge once promoted.
+        // Other pre-existing cycles or malformed chance choices must not be
+        // smuggled into a previously safe root by this operation either.
+        let mut colors = vec![0u8; self.nodes.len()];
+        let mut shapes: FxHashMap<u32, (bool, Vec<u32>)> = FxHashMap::default();
+        shapes.insert(infoset, (to_move_white, ordered_keys));
+        fn visit(engine: &EqEngine, id: u32, target: u32, colors: &mut [u8],
+                 shapes: &mut FxHashMap<u32, (bool, Vec<u32>)>) -> PyResult<()> {
+            use pyo3::exceptions::PyValueError;
+            if id == target {
+                return Err(PyValueError::new_err("Promotion would create a cycle"));
+            }
+            let i = id as usize;
+            if i >= engine.nodes.len() {
+                return Err(PyValueError::new_err("Promotion child outside tree"));
+            }
+            if colors[i] == 1 {
+                return Err(PyValueError::new_err("Promotion descendants contain a cycle"));
+            }
+            if colors[i] == 2 { return Ok(()); }
+            colors[i] = 1;
+            let node = &engine.nodes[i];
+            if !node.leaf_value.is_finite() || !node.terminal_val_white.is_finite() {
+                return Err(PyValueError::new_err("Promotion descendant values must be finite"));
+            }
+            if !node.is_terminal && !node.child_nodes.is_empty() {
+                if let Some(probabilities) = &node.chance {
+                    if probabilities.len() != node.child_nodes.len()
+                        || probabilities.iter().any(|p| !p.is_finite() || *p < 0.0)
+                        || (probabilities.iter().sum::<f64>() - 1.0).abs() > 1e-12 {
+                        return Err(PyValueError::new_err("Promotion descendant chance is invalid"));
+                    }
+                } else {
+                    let mut shape = node.child_keys.clone(); shape.sort_unstable();
+                    if shape.len() != node.child_nodes.len() || shape.windows(2).any(|p| p[0] == p[1]) {
+                        return Err(PyValueError::new_err("Promotion descendant actions are invalid"));
+                    }
+                    if let Some((owner, previous)) = shapes.get(&node.infoset) {
+                        if *owner != node.to_move_white || *previous != shape {
+                            return Err(PyValueError::new_err("Promotion descendants violate shared infoset shape"));
+                        }
+                    } else { shapes.insert(node.infoset, (node.to_move_white, shape)); }
+                }
+                for &child in &node.child_nodes { visit(engine, child, target, colors, shapes)?; }
+            }
+            colors[i] = 2;
+            Ok(())
+        }
+        for &child in &child_ids { visit(self, child, node_id, &mut colors, &mut shapes)?; }
+        // Commit only after every check above. Allocating a new infoset here
+        // creates no regret entries, so first-expansion seeding stays explicit.
+        self.ensure_infoset(infoset);
+        let node = &mut self.nodes[index];
+        node.to_move_white = to_move_white;
+        node.infoset = infoset;
+        node.child_keys = keys;
+        node.child_nodes = child_ids;
+        node.chance = None;
+        Ok(())
     }
 
     /// Smart-regret seed at expansion (expand_leaf sets regret=1.0 on the best
     /// Stockfish child, 0.0 otherwise).
     fn seed_regret(&mut self, infoset: u32, key: u32, value: f64) {
         self.ensure_infoset(infoset);
+        self.infosets[infoset as usize].seeded = true;
         self.infosets[infoset as usize]
             .actions
             .entry(key)
@@ -3639,36 +3915,28 @@ impl EqEngine {
             .regret = value;
     }
 
-    /// One full equilibrium pass: for each traverser in (perspective, !persp),
-    /// walk every root. Mirrors the multiroot coordinator's inner double loop.
-    fn equilibrium_pass(&mut self, root_ids: Vec<u32>, perspective_white: bool) {
-        self.equilibrium_pass_with(root_ids, perspective_white, /* full_cfv_backprop */ false);
+    /// Historical external-sampling pass, retained for baseline byte parity.
+    fn equilibrium_pass(&mut self, root_ids: Vec<u32>, perspective_white: bool) -> PyResult<()> {
+        self.equilibrium_pass_with(root_ids, perspective_white, false)
     }
 
-    /// PCFR+ variant: when `full_cfv_backprop` is true, the opponent branch
-    /// in `eq_traverse` sums over all children (Obscuro/PCFR+) instead of
-    /// external-sampling one. Default `equilibrium_pass` keeps external
-    /// sampling for byte-parity with the Python reference.
-    fn equilibrium_pass_with(
-        &mut self,
-        root_ids: Vec<u32>,
-        perspective_white: bool,
-        full_cfv_backprop: bool,
-    ) {
+    /// Full-CFV now freezes the profile per traverser and aggregates each
+    /// shared infoset once. Sampling mode retains the historical update path.
+    fn equilibrium_pass_with(&mut self, root_ids: Vec<u32>, perspective_white: bool, full_cfv_backprop: bool) -> PyResult<()> {
+        if full_cfv_backprop {
+            let weights = vec![1.0; root_ids.len()];
+            return self.equilibrium_pass_reach(root_ids, perspective_white, weights.clone(), weights);
+        }
+        if root_ids.iter().any(|&r| r as usize >= self.nodes.len()) {
+            return Err(pyo3::exceptions::PyValueError::new_err("Root outside tree"));
+        }
         for &traverser in &[perspective_white, !perspective_white] {
             for &r in &root_ids {
-                eq_traverse(
-                    &self.nodes,
-                    &mut self.infosets,
-                    &mut self.rng,
-                    r,
-                    traverser,
-                    perspective_white,
-                    full_cfv_backprop,
-                    /* reach_weight */ 1.0,
-                );
+                eq_traverse(&self.nodes, &mut self.infosets, &mut self.rng, r,
+                    traverser, perspective_white, false, 1.0);
             }
         }
+        Ok(())
     }
 
     /// Counterfactual-weighted full-width PCFR+ pass (Obscuro parity K1.4; opt-in,
@@ -3681,7 +3949,10 @@ impl EqEngine {
     /// strategies match the unpruned pass: each infoset of the traverser that
     /// the pass did not reach gets prediction `last_regret = 0`, as its
     /// unpruned update would. PUCT bookkeeping inside skipped subtrees is not
-    /// updated.
+    /// updated. This explicit full-iterate predictor convention differs from
+    /// `equilibrium_pass_frozen`, which preserves unvisited predictors (literal
+    /// paper Figure 11 Visited semantics). Keep the APIs/diagnostics distinct.
+    /// Scope boundaries and chance probabilities are honored by both APIs.
     #[pyo3(signature = (root_ids, perspective_white, root_weights, prune_zero_reach=false))]
     fn equilibrium_pass_cf(
         &mut self,
@@ -3696,114 +3967,20 @@ impl EqEngine {
         py.detach(|| self.cf_pass(root_ids, perspective_white, root_weights, prune_zero_reach))
     }
 
-    /// Resolve-gadget per-world-weighted equilibrium pass (proper-gadget Step 1).
-    ///
-    /// Like `equilibrium_pass_with(.., full_cfv_backprop=true)` but the PERSPECTIVE
-    /// traverser pass scales each root's regret contribution by `weights[i]` (the
-    /// Resolve gadget's `alpha(J)·P(follow|J)` for that world). Worlds the opponent
-    /// would EXIT get ~0 weight → they exert ~no gradient on our shared root
-    /// strategy, so the engine stops defending worlds the opponent will not enter —
-    /// the anti-over-caution mechanism the read-only post-hoc cap lacks.
-    ///
-    /// The OPPONENT traverser pass is UNWEIGHTED (weight 1.0): the opponent's
-    /// within-world best response is independent of how likely it is to enter — the
-    /// follow/exit decision is the gadget's, solved separately by the Python
-    /// `ResolveGadget` RM+ and fed back here as `weights`. (Uniform alpha over
-    /// uniformly-sampled worlds would be a constant scale = no relative change
-    /// anyway.)
-    ///
-    /// `weights` must align with `root_ids` (same length, same order). The pass is
-    /// full-CFV (Obscuro/PCFR+) — the gadget regime always runs full-CFV.
-    fn equilibrium_pass_weighted(
-        &mut self,
-        root_ids: Vec<u32>,
-        perspective_white: bool,
-        weights: Vec<f64>,
-    ) -> PyResult<()> {
-        if weights.len() != root_ids.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "equilibrium_pass_weighted: {} weights for {} roots",
-                weights.len(),
-                root_ids.len()
-            )));
-        }
-        // Perspective traverser: per-root gadget weight.
-        for (i, &r) in root_ids.iter().enumerate() {
-            eq_traverse(
-                &self.nodes,
-                &mut self.infosets,
-                &mut self.rng,
-                r,
-                perspective_white,
-                perspective_white,
-                /* full_cfv_backprop */ true,
-                weights[i],
-            );
-        }
-        // Opponent traverser: unweighted.
-        for &r in &root_ids {
-            eq_traverse(
-                &self.nodes,
-                &mut self.infosets,
-                &mut self.rng,
-                r,
-                !perspective_white,
-                perspective_white,
-                /* full_cfv_backprop */ true,
-                1.0,
-            );
-        }
-        Ok(())
+    /// Legacy gadget contract: perspective receives per-root weights; opponent
+    /// roots remain unweighted. Use equilibrium_pass_reach for chance-weighted
+    /// roots for both players, or explicit chance nodes for a complete game.
+    fn equilibrium_pass_weighted(&mut self, root_ids: Vec<u32>, perspective_white: bool, weights: Vec<f64>) -> PyResult<()> {
+        let opponent = vec![1.0; root_ids.len()];
+        self.equilibrium_pass_reach(root_ids, perspective_white, weights, opponent)
     }
 
-    /// FUSED variant of `equilibrium_pass_weighted` (FOW_GADGET_FUSED_EVAL): same
-    /// two traverser passes, but RETURNS the perspective-pass per-root values so the
-    /// Resolve gadget's RM+ update needs no separate `root_node_values` traversal
-    /// (~1 of 3 full tree walks per iteration eliminated at interval=1). The values
-    /// are the traversal's own returns — computed under each infoset's pre-update
-    /// strategy this iteration, but roots are walked sequentially, so root i+1 sees
-    /// regrets root i just updated (a slight intra-pass skew vs `eq_eval`'s clean
-    /// snapshot). The caller therefore steps the gadget AFTER the pass: weights lag
-    /// the values by ONE iteration (still lockstep cadence, unlike interval=10's
-    /// ten-iter lag) — validated on the king-risk rig before use.
-    fn equilibrium_pass_weighted_values(
-        &mut self,
-        root_ids: Vec<u32>,
-        perspective_white: bool,
-        weights: Vec<f64>,
-    ) -> PyResult<Vec<f64>> {
-        if weights.len() != root_ids.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "equilibrium_pass_weighted_values: {} weights for {} roots",
-                weights.len(),
-                root_ids.len()
-            )));
-        }
-        let mut values = Vec::with_capacity(root_ids.len());
-        for (i, &r) in root_ids.iter().enumerate() {
-            values.push(eq_traverse(
-                &self.nodes,
-                &mut self.infosets,
-                &mut self.rng,
-                r,
-                perspective_white,
-                perspective_white,
-                /* full_cfv_backprop */ true,
-                weights[i],
-            ));
-        }
-        for &r in &root_ids {
-            eq_traverse(
-                &self.nodes,
-                &mut self.infosets,
-                &mut self.rng,
-                r,
-                !perspective_white,
-                perspective_white,
-                /* full_cfv_backprop */ true,
-                1.0,
-            );
-        }
+    /// As weighted, returning the perspective-pass frozen pre-update values.
+    fn equilibrium_pass_weighted_values(&mut self, root_ids: Vec<u32>, perspective_white: bool, weights: Vec<f64>) -> PyResult<Vec<f64>> {
+        self.validate_frozen(&root_ids, &weights)?;
+        let values = self.equilibrium_pass_frozen(root_ids.clone(), perspective_white, perspective_white, weights)?;
+        let opponent = vec![1.0; root_ids.len()];
+        self.equilibrium_pass_frozen(root_ids, perspective_white, !perspective_white, opponent)?;
         Ok(values)
     }
 
@@ -3816,7 +3993,8 @@ impl EqEngine {
     /// reset (only the traversals increment `visits`); divide a delta by the
     /// passes run to get nodes visited per pass. `internal_nodes` counts
     /// expanded non-terminal nodes; `kluss_keep` is the keep-set size (0 = no
-    /// KLUSS filter), which restricts leaf selection only, not the passes.
+    /// KLUSS filter). Full-CFV/frozen/cf passes now use it as a boundary;
+    /// the historical sampled pass retains its original traversal behavior.
     fn scope_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
         let d = pyo3::types::PyDict::new(py);
         let internal = self
@@ -3975,6 +4153,7 @@ impl EqEngine {
             } else {
                 n.child_nodes.clear();
                 n.child_keys.clear();
+                n.chance = None;
             }
             new_stable.push(self.node_stable[i]);
             self.nodes.push(n);
@@ -4040,6 +4219,7 @@ impl EqEngine {
         perspective_white: bool,
     ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
         self.sync_stable();
+        if !root_ids.is_empty() { self.validate_frozen(&root_ids, &vec![1.0; root_ids.len()])?; }
         let d = pyo3::types::PyDict::new(py);
         d.set_item("generation", self.generation)?;
         d.set_item("nodes", self.nodes.len())?;
@@ -4047,7 +4227,7 @@ impl EqEngine {
         let strategies = pyo3::types::PyDict::new(py);
         let mut seen = vec![false; self.infosets.len()];
         for n in &self.nodes {
-            if n.is_terminal || n.child_nodes.is_empty() || seen[n.infoset as usize] {
+            if n.is_terminal || n.chance.is_some() || n.child_nodes.is_empty() || seen[n.infoset as usize] {
                 continue;
             }
             seen[n.infoset as usize] = true;
@@ -4065,7 +4245,7 @@ impl EqEngine {
             roots_stable.push(*self.node_stable.get(r as usize).ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err(format!("snapshot: no node {r}"))
             })?);
-            values.push(eq_eval(&self.nodes, &self.infosets, r, perspective_white));
+            values.push(eq_eval(&self.nodes, &self.infosets, self.kluss_keep.as_ref(), r, perspective_white));
         }
         d.set_item("root_stable_ids", roots_stable)?;
         d.set_item("root_values", values)?;
@@ -4098,47 +4278,25 @@ impl EqEngine {
     /// Per-root node value (perspective POV) under the CURRENT strategy profile —
     /// read-only (`eq_eval`, no mutation). The Resolve gadget negates this to get
     /// each world's OPPONENT-POV value `u(x,y|J)` for its follow/exit RM+ update.
-    fn root_node_values(&self, root_ids: Vec<u32>, perspective_white: bool) -> Vec<f64> {
-        root_ids
-            .iter()
-            .map(|&r| eq_eval(&self.nodes, &self.infosets, r, perspective_white))
-            .collect()
+    fn root_node_values(&self, root_ids: Vec<u32>, perspective_white: bool) -> PyResult<Vec<f64>> {
+        if root_ids.is_empty() { return Ok(Vec::new()); }
+        self.validate_frozen(&root_ids, &vec![1.0; root_ids.len()])?;
+        Ok(root_ids.iter().map(|&r| eq_eval(&self.nodes, &self.infosets, self.kluss_keep.as_ref(), r, perspective_white)).collect())
     }
 
-    /// MERGED full-CFV equilibrium pass: ONE walk per root updating both players'
-    /// regrets (vs `equilibrium_pass_with`'s two walks). Valid CFR, different
-    /// per-iterate values than the two-pass — flag-gated, strength-validated.
-    /// See `eq_traverse_merged`. ~2x fewer node visits at the full-CFV regime.
-    fn equilibrium_pass_merged(&mut self, root_ids: Vec<u32>, perspective_white: bool) {
-        for &r in &root_ids {
-            eq_traverse_merged(&self.nodes, &mut self.infosets, r, perspective_white, 1.0);
-        }
+    /// Simultaneous frozen-profile variant: collect BOTH players before
+    /// applying either update. This intentionally differs from alternating.
+    fn equilibrium_pass_merged(&mut self, root_ids: Vec<u32>, perspective_white: bool) -> PyResult<()> {
+        let weights = vec![1.0; root_ids.len()];
+        self.equilibrium_pass_merged_weighted(root_ids, perspective_white, weights)
     }
 
-    /// Weighted MERGED pass for the iterative Resolve gadget: ONE walk per root
-    /// updating both players' regrets, with the perspective player's regret
-    /// scaled by the gadget world-weight `alpha(J)·P(follow|J)` (the opponent's
-    /// in-world best response stays unweighted, mirroring the two-pass split).
-    /// 2 full walks per iteration (this + the clean `root_node_values` read)
-    /// instead of the two-pass path's 3 — the LAG-FREE throughput lever (the
-    /// fused-eval variant's one-iter weight lag flipped a knife-edge king-hang
-    /// back on; this keeps the gadget update on a pre-pass snapshot).
-    fn equilibrium_pass_merged_weighted(
-        &mut self,
-        root_ids: Vec<u32>,
-        perspective_white: bool,
-        weights: Vec<f64>,
-    ) -> PyResult<()> {
-        if weights.len() != root_ids.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "equilibrium_pass_merged_weighted: {} weights for {} roots",
-                weights.len(),
-                root_ids.len()
-            )));
-        }
-        for (i, &r) in root_ids.iter().enumerate() {
-            eq_traverse_merged(&self.nodes, &mut self.infosets, r, perspective_white, weights[i]);
-        }
+    fn equilibrium_pass_merged_weighted(&mut self, root_ids: Vec<u32>, perspective_white: bool, weights: Vec<f64>) -> PyResult<()> {
+        let owners = self.validate_frozen(&root_ids, &weights)?;
+        let (_, perspective) = self.collect_pass(&root_ids, perspective_white, perspective_white, &weights);
+        let (_, opponent) = self.collect_pass(&root_ids, perspective_white, !perspective_white, &vec![1.0; root_ids.len()]);
+        eq_apply_frozen(&mut self.infosets, perspective, perspective_white, &owners);
+        eq_apply_frozen(&mut self.infosets, opponent, !perspective_white, &owners);
         Ok(())
     }
 
@@ -4218,6 +4376,7 @@ impl EqEngine {
         for n in &self.nodes {
             node_child_bytes += n.child_keys.capacity() * std::mem::size_of::<u32>();
             node_child_bytes += n.child_nodes.capacity() * std::mem::size_of::<u32>();
+            node_child_bytes += n.chance.as_ref().map_or(0, |p| p.capacity() * std::mem::size_of::<f64>());
         }
         // Each infoset has one actions HashMap of u32 → ActionStats.
         // ActionStats is 6 × 8 = 48 bytes; hash control adds ~8; so ~64B/entry.
@@ -4354,6 +4513,7 @@ impl EqEngine {
                 infoset,
                 child_keys: Vec::new(),
                 child_nodes: Vec::new(),
+            chance: None,
                 pos: Some(NodePos::Mini(next_setup)),
                 hist_white: child_hist_white,
                 hist_black: child_hist_black,
@@ -4456,6 +4616,7 @@ impl EqEngine {
                 infoset,
                 child_keys: Vec::new(),
                 child_nodes: Vec::new(),
+            chance: None,
                 pos: Some(NodePos::Xiangqi(next_setup)),
                 hist_white: child_hist_white,
                 hist_black: child_hist_black,
@@ -5049,6 +5210,41 @@ mod tests {
     use super::*;
 
     const STARTPOS: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+    #[test]
+    fn frozen_shared_infoset_updates_once_after_all_histories() {
+        let mut e = EqEngine::new(vec![0; 624], 624);
+        let mut roots = Vec::new();
+        for row in [[1.0, -1.0], [-1.0, 1.0]] {
+            let root = e.add_node(true, false, 0.0, 0.0, 0);
+            let a = e.add_node(false, false, row[0], 0.0, 1);
+            let b = e.add_node(false, false, row[1], 0.0, 1);
+            e.link_children(root, vec![10, 11], vec![a, b]).unwrap();
+            roots.push(root);
+        }
+        e.equilibrium_pass_frozen(roots, true, true, vec![1.0, 1.0]).unwrap();
+        assert_eq!(e.current_strategy(0, vec![10, 11]), vec![0.5, 0.5]);
+        assert_eq!(e.last_regret_get(0, 10), 0.0);
+        assert_eq!(e.last_regret_get(0, 11), 0.0);
+    }
+
+    #[test]
+    fn chance_is_fixed_and_enters_counterfactual_reach() {
+        let mut e = EqEngine::new(vec![0; 624], 624);
+        let mut roots = Vec::new();
+        for row in [[1.0, -1.0], [-1.0, 1.0]] {
+            let root = e.add_node(true, false, 0.0, 0.0, 0);
+            let a = e.add_node(false, false, row[0], 0.0, 1);
+            let b = e.add_node(false, false, row[1], 0.0, 1);
+            e.link_children(root, vec![10, 11], vec![a, b]).unwrap();
+            roots.push(root);
+        }
+        let chance = e.add_chance_node(vec![0.25, 0.75], roots).unwrap();
+        e.equilibrium_pass_frozen(vec![chance], true, true, vec![1.0]).unwrap();
+        assert_eq!(e.last_regret_get(0, 10), -0.5);
+        assert_eq!(e.last_regret_get(0, 11), 0.5);
+        assert_eq!(e.current_strategy(0, vec![10, 11]), vec![0.0, 1.0]);
+    }
 
     #[test]
     fn fen_roundtrip_startpos() {

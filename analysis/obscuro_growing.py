@@ -1,0 +1,583 @@
+"""Incremental native two-sided GT-CFR with explicit partial-history boundaries.
+
+Expanding one modeled history promotes its native leaf in place. It never
+expands its whole infoset merely to manufacture role closure, and never resets
+existing optimizer state during a search. Snapshots retain boundary actors for
+separate exact partial-game CFV accounting.
+"""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass, replace
+from fractions import Fraction
+import importlib
+import math
+import random
+from types import MappingProxyType
+
+from analysis.obscuro_chess_game import (
+    ChessHistory, ResourceLimit, _advance_history, _infoset, _validate_history,
+)
+from analysis.obscuro_kluss import Edge, HistoryForest, HistoryNode
+from analysis.obscuro_native_adapter import _PredictiveRM, _simplex
+from analysis.obscuro_oracle import rational
+from analysis.obscuro_partial import PartialBlueprint
+from analysis.obscuro_resolve import SharedContinuation, resolve_distribution
+from analysis.obscuro_reuse import PrivateHistory, freeze_blueprint
+
+
+@dataclass(frozen=True)
+class GrowthChild:
+    action: str
+    node: HistoryNode
+    evidence: tuple
+    boundary_actor: int | None = None
+
+    def __post_init__(self):
+        object.__setattr__(self, 'evidence', tuple(self.evidence))
+        n = self.node
+        if (not isinstance(self.action, str) or not self.action or not isinstance(n, HistoryNode)
+                or n.role not in ('leaf', 'terminal') or n.edges
+                or not isinstance(n.history, str) or not n.history or not isinstance(n.state, str) or not n.state
+                or len(n.infosets) != 2 or any(not isinstance(i, str) or not i for i in n.infosets)
+                or len(self.evidence) != 2 or any(not isinstance(p, PrivateHistory) for p in self.evidence)
+                or (n.role == 'leaf' and (type(self.boundary_actor) is not int or self.boundary_actor not in (0, 1)))
+                or (n.role == 'terminal' and self.boundary_actor is not None)
+                or not -1 <= rational(n.value_us) <= 1):
+            raise ValueError('A growth child needs explicit boundary actor/evidence and bounded utility')
+        object.__setattr__(self, 'node', replace(n, value_us=rational(n.value_us)))
+
+
+@dataclass(frozen=True)
+class Expansion:
+    children: tuple
+    records: tuple = ()
+
+    def __post_init__(self):
+        object.__setattr__(self, 'children', tuple(self.children))
+        object.__setattr__(self, 'records', tuple(self.records))
+        if (not self.children or any(not isinstance(c, GrowthChild) for c in self.children)
+                or len({c.action for c in self.children}) != len(self.children)
+                or len({c.node.history for c in self.children}) != len(self.children)):
+            raise ValueError('Expansion needs distinct action/history children')
+
+
+class ChessExpander:
+    """All legal children of ONE chess history, with one parent MultiPV call."""
+    def __init__(self, records, evaluator, perspective):
+        if type(perspective) is not bool or not callable(evaluator):
+            raise ValueError('Explicit chess perspective and evaluator required')
+        self.records = dict(records)
+        self.evaluator, self.perspective = evaluator, perspective
+
+    def __call__(self, history):
+        from referee import fow_moves, outcome
+        record = self.records[history]
+        _validate_history(record, self.perspective)
+        board = record.board()
+        if outcome(board, Counter(record.positions)) is not None:
+            raise ValueError('Cannot expand a referee-terminal history')
+        actions = tuple(sorted(m.uci() for m in fow_moves(board)))
+        batch = getattr(self.evaluator, 'children', None)
+        values = batch(board.copy(stack=False), self.perspective) if callable(batch) else None
+        if values is not None and set(values) != set(actions):
+            raise ValueError('Parent evaluator must cover every FoW-legal action')
+        children, records = [], {}
+        for action in actions:
+            child = _advance_history(record, action, self.perspective)
+            next_board = child.board()
+            result = outcome(next_board, Counter(child.positions))
+            if result is not None:
+                value = Fraction(0) if result[0] == '1/2-1/2' else Fraction(
+                    1 if (result[0] == '1-0') == self.perspective else -1)
+                role, actor = 'terminal', None
+            else:
+                value = rational(values[action] if values is not None else self.evaluator(next_board.copy(stack=False), self.perspective))
+                role, actor = 'leaf', 0 if next_board.turn == self.perspective else 1
+            node = HistoryNode(child.history, child.fen,
+                tuple(_infoset(p, child.private[p]) for p in (0, 1)), role, value_us=value)
+            children.append(GrowthChild(action, node, child.private, actor))
+            records[child.history] = child
+        # This provider records only a complete validated expansion. The search
+        # checks its own node cap before requesting the provider where possible.
+        return Expansion(tuple(children), tuple(records.values()))
+
+    def accept(self, expansion):
+        self.records.update((h.history, h) for h in expansion.records)
+
+
+@dataclass(frozen=True)
+class NativeGrowthStep:
+    iteration: int
+    revision: int
+    policy: object
+    resolve_enter: object
+    maxmargin_policy: object
+    group_values_us: tuple
+
+
+class _ExpansionStats:
+    """Expansion visits, deliberately separate from CFR's PUCT bookkeeping."""
+    def __init__(self, actions):
+        self.actions = tuple(actions)
+        self.visits = 0
+        self.chosen = {a: 0 for a in self.actions}
+        self.sum = {a: 0.0 for a in self.actions}
+        self.sum_sq = {a: 0.0 for a in self.actions}
+
+    def variance(self, action):
+        # Literal C.4 empirical variance, with prior samples -1,+1. The paper
+        # calls this sigma; we do not silently replace it by a standard deviation.
+        count = self.chosen[action] + 2
+        mean = self.sum[action] / count
+        return max(0.0, (self.sum_sq[action]+2) / count - mean*mean)
+
+    def record(self, values, chosen):
+        # Each action's empirical samples come from selections of that
+        # action. Sampling every unchosen action would shrink its exploration
+        # variance without visiting it and can permanently starve a branch.
+        value = float(values[chosen])
+        self.sum[chosen] += value
+        self.sum_sq[chosen] += value*value
+        self.visits += 1
+        self.chosen[chosen] += 1
+
+    def choose(self, values, strategy, rng, exploring):
+        if exploring:
+            support = [a for a in self.actions if strategy[a] > 0]
+            if not support:
+                raise ValueError('Current strategy must have positive support')
+            if rng.random() < .5:
+                chosen = rng.choice(support)
+            else:
+                chosen = min(self.actions, key=lambda a: (
+                    -(float(values[a]) + self.variance(a)*math.sqrt(self.visits)/(1+self.chosen[a])), a))
+        else:
+            chosen = _sample(self.actions, [strategy[a] for a in self.actions], rng)
+        self.record(values, chosen)
+        return chosen
+
+
+def _sample(actions, weights, rng):
+    weights = [float(p) for p in weights]
+    total = sum(weights)
+    if (not actions or len(actions) != len(weights) or not math.isfinite(total) or total <= 0
+            or any(not math.isfinite(p) or p < 0 for p in weights)):
+        raise ValueError('Expansion sampling requires positive finite total mass')
+    ticket = rng.random()*total
+    for action, probability in zip(actions, weights):
+        ticket -= probability
+        if ticket < 0:
+            return action
+    return actions[-1]
+
+
+class NativeGrowingSearch:
+    """One mutable native continuation, fixed gadget roots, alternating growth.
+
+    Supply SharedContinuation for a resolve/maxmargin solve, or PartialBlueprint
+    with plain=True for explicit first-game initialization without fabricated
+    previous values. Boundary actors cover every leaf in the full snapshot.
+    """
+    def __init__(self, continuation, boundary_actors=None, expander=None, *, seed=0,
+                 max_nodes=10000, plain=False, initial_policy=None):
+        if type(seed) is not int or type(max_nodes) is not int or max_nodes < 1 or type(plain) is not bool:
+            raise ValueError('Explicit seed, positive node bound and boolean plain mode required')
+        if plain:
+            partial = continuation if isinstance(continuation, PartialBlueprint) else PartialBlueprint(continuation, boundary_actors)
+            self.continuation, self.groups = None, ()
+        else:
+            if not isinstance(continuation, SharedContinuation):
+                raise ValueError('Gadget search needs a SharedContinuation')
+            partial = PartialBlueprint(continuation.snapshot, boundary_actors)
+            self.continuation, self.groups = continuation, continuation.groups
+        if not callable(expander):
+            raise ValueError('A complete one-history expansion provider is required')
+        for group in self.groups:
+            try:
+                if not math.isfinite(float(group.alternate_us)):
+                    raise ValueError('Native alternate utilities must be finite in double precision')
+            except OverflowError:
+                raise ValueError('Native alternate utilities must be finite in double precision')
+        self.plain, self.expander, self.max_nodes = plain, expander, max_nodes
+        self.resource_status = 'within-tree-node-limit'
+        self.base = partial.snapshot
+        self.nodes = self.base.forest.by_id()
+        if len(self.nodes) > max_nodes:
+            raise ResourceLimit('Initial historical model exceeds node limit')
+        self.evidence = self.base.evidence_map()
+        self._parents = {e.child: n.history for n in self.nodes.values() for e in n.edges}
+        self.boundary_actors = partial.boundary_map()
+        self.policies = self.base.policy_map()
+        self.seed, self.rng = seed, random.Random(seed)
+        self.iteration, self.revision, self._next_player = 0, 0, 0
+        frontier = tuple(h for h, _ in self.base.root_weights) if plain else tuple(h for g in self.groups for h in g.histories)
+        self.active = set(self.base.forest.descendants(frontier))
+        self.frontier = frontier
+        native = importlib.import_module('fow_rust')
+        state = self.rng.getstate()[1]
+        self.engine = native.EqEngine(list(state[:624]), state[624])
+        if not callable(getattr(self.engine, 'promote_node', None)):
+            raise RuntimeError('Rebuild native extension with incremental promote_node API')
+        self.node_ids, self.infosets, self.actions = {}, {}, {}
+        self._identity, self._reverse, self._turn = {}, {}, {}
+        for h, node in self.nodes.items():
+            self._validate_identity(node, self.evidence[h], self.boundary_actors.get(h), commit=True)
+        for h in frontier:
+            self._compile(h)
+        if plain:
+            self.roots = tuple(self.node_ids[h] for h, _ in self.base.root_weights)
+            self._plain_weights = tuple(p for _, p in self.base.root_weights)
+        else:
+            self.roots = tuple(self.engine.add_chance_node([float(p) for _, p in g.chance],
+                [self.node_ids[h] for h, _ in g.chance]) for g in self.groups)
+            self.alpha = dict(resolve_distribution(self.groups).alpha)
+            self._resolve = {g.infoset: _PredictiveRM(('exit', 'play')) for g in self.groups}
+            self._maxmargin = _PredictiveRM(tuple(g.infoset for g in self.groups))
+        active_policy = {key: self.policies[key] for key in self.actions}
+        if initial_policy is not None:
+            if set(initial_policy) != set(active_policy):
+                raise ValueError('Initial policy must cover exactly active expanded infosets')
+            active_policy = initial_policy
+        for key, policy in active_policy.items():
+            labels = self.actions[key]
+            if set(policy) != set(labels) or any(rational(p) < 0 for p in policy.values()) or sum(map(rational, policy.values())) != 1:
+                raise ValueError('Invalid initial behavioral policy')
+            for i, action in enumerate(labels):
+                self.engine.seed_regret(self.infosets[key], i, float(policy[action]))
+        self.new = set(self.active)
+        self._stats = {}
+        self._root_stats = None if plain else _ExpansionStats(tuple(g.infoset for g in self.groups))
+        self._cache = None
+
+    @property
+    def records(self):
+        return getattr(self.expander, 'records', {})
+
+    @property
+    def nodecount(self):
+        return len(self.nodes)
+
+    def _validate_identity(self, node, evidence, actor, *, commit):
+        turn = None if node.role == 'terminal' else actor if node.role == 'leaf' else 0 if node.role == 'us' else 1 if node.role == 'opponent' else 'chance'
+        for player in (0, 1):
+            key, events = (player, node.infosets[player]), evidence[player].events
+            if key in self._identity and self._identity[key] != events:
+                raise ValueError('Canonical infoset merges distinct private histories')
+            if (player, events) in self._reverse and self._reverse[(player, events)] != key[1]:
+                raise ValueError('Equal private histories cannot be split')
+            status = ('terminal' if turn is None else turn == player)
+            if key in self._turn and self._turn[key] != status:
+                raise ValueError('Private history must determine move/public termination status')
+            if commit:
+                self._identity[key], self._reverse[(player, events)], self._turn[key] = events, key[1], status
+
+    def _infoset(self, player, info):
+        key = (player, info)
+        if key not in self.infosets:
+            self.infosets[key] = len(self.infosets)
+        return self.infosets[key]
+
+    def _compile(self, history):
+        if history in self.node_ids:
+            return self.node_ids[history]
+        n = self.nodes[history]
+        if n.role == 'terminal':
+            native_id = self.engine.add_node(True, True, float(n.value_us), float(n.value_us), 0)
+        elif n.role == 'chance':
+            children = [self._compile(e.child) for e in n.edges]
+            native_id = self.engine.add_chance_node([float(e.probability) for e in n.edges], children)
+        else:
+            player = self.boundary_actors[history] if n.role == 'leaf' else 0 if n.role == 'us' else 1
+            key = (player, n.infosets[player])
+            native_id = self.engine.add_node(player == 0, False, 0, float(n.value_us or 0), self._infoset(*key))
+            if n.role != 'leaf':
+                labels = tuple(sorted(e.action for e in n.edges))
+                if key in self.actions and self.actions[key] != labels:
+                    raise ValueError('Canonical acting infoset has inconsistent action identities')
+                self.actions[key] = labels
+                children = [self._compile(e.child) for e in n.edges]
+                self.engine.link_children(native_id, [labels.index(e.action) for e in n.edges], children)
+        self.node_ids[history] = native_id
+        return native_id
+
+    def current_policy(self):
+        return {key: _simplex(labels, self.engine.current_strategy(self.infosets[key], list(range(len(labels)))))
+                for key, labels in self.actions.items()}
+
+    def root_policies(self):
+        if self.plain:
+            return None, None
+        return ({j: rm.policy()['play'] for j, rm in self._resolve.items()}, self._maxmargin.policy())
+
+    def root_weights(self):
+        if self.plain:
+            return self._plain_weights
+        enters, maximum = self.root_policies()
+        pmax = max(enters.values())
+        return tuple(pmax*self.alpha[g.infoset]*enters[g.infoset]+(1-pmax)*maximum[g.infoset]
+                     for g in self.groups)
+
+    def _mark_seen(self, player, weights, policy):
+        def visit(h):
+            self.new.discard(h)
+            n = self.nodes[h]
+            if n.role in ('leaf', 'terminal'):
+                return
+            if n.role == 'chance':
+                for e in n.edges:
+                    if e.probability > 0:
+                        visit(e.child)
+            else:
+                actor = 0 if n.role == 'us' else 1
+                sigma = policy[(actor, n.infosets[actor])]
+                for e in n.edges:
+                    if actor == player or sigma[e.action] > 0:
+                        visit(e.child)
+        if self.plain:
+            # Native plain weights ALREADY are root chance, so do not square.
+            starts = list(zip((h for h, _ in self.base.root_weights), weights))
+        else:
+            starts = [(h, p*w) for g, w in zip(self.groups, weights) for h, p in g.chance]
+        for h, weight in starts:
+            if weight > 0:
+                visit(h)
+
+    def step(self):
+        weights = self.root_weights()
+        for player in (0, 1):
+            current = self.current_policy()
+            pass_weights = weights if player == 0 or self.plain else [1]*len(self.roots)
+            self._mark_seen(player, pass_weights, current)
+            values = self.engine.equilibrium_pass_frozen(list(self.roots), True, player == 0, list(map(float, pass_weights)))
+        if not self.plain:
+            margins = [value+float(g.alternate_us) for value, g in zip(values, self.groups)]
+            self._maxmargin.update(margins)
+            for g, margin in zip(self.groups, margins):
+                self._resolve[g.infoset].update((0.0, margin))
+        self.iteration += 1
+        self._cache = None
+        enters, maximum = self.root_policies()
+        policy = {key: MappingProxyType(dict(v)) for key, v in self.current_policy().items()}
+        group_values = tuple(-Fraction(str(v)) for v in values)
+        return NativeGrowthStep(self.iteration, self.revision, MappingProxyType(policy),
+            None if enters is None else MappingProxyType(enters),
+            None if maximum is None else MappingProxyType(maximum), group_values)
+
+    def _conditional(self):
+        if self._cache is not None:
+            return self._cache
+        policy, values = self.current_policy(), {}
+        def backward(h):
+            n = self.nodes[h]
+            if n.role in ('leaf', 'terminal'):
+                v = rational(n.value_us)
+            elif n.role == 'chance':
+                v = sum(e.probability*backward(e.child) for e in n.edges)
+            else:
+                p = 0 if n.role == 'us' else 1
+                sigma = policy[(p, n.infosets[p])]
+                v = sum(sigma[e.action]*backward(e.child) for e in n.edges)
+            values[h] = v
+            return v
+        for h in self.frontier:
+            backward(h)
+        conditional = {}
+        for player in (0, 1):
+            sums, normals = {}, {}
+            def forward(h, weight):
+                n = self.nodes[h]
+                actor = self.boundary_actors.get(h) if n.role == 'leaf' else 0 if n.role == 'us' else 1 if n.role == 'opponent' else None
+                if actor == player:
+                    key = (player, n.infosets[player])
+                    if key in self.actions:
+                        normals[key] = normals.get(key, Fraction(0))+weight
+                        row = sums.setdefault(key, {a: Fraction(0) for a in self.actions[key]})
+                        for action in row:
+                            v = values[h] if n.role == 'leaf' else values[next(e.child for e in n.edges if e.action == action)]
+                            row[action] += weight*v
+                if n.role in ('leaf', 'terminal'):
+                    return
+                if n.role == 'chance':
+                    for e in n.edges:
+                        forward(e.child, weight*e.probability)
+                else:
+                    actor = 0 if n.role == 'us' else 1
+                    sigma = policy[(actor, n.infosets[actor])]
+                    for e in n.edges:
+                        forward(e.child, weight if actor == player else weight*sigma[e.action])
+            root_weights = self.root_weights() if player == 0 or self.plain else [Fraction(1)]*len(self.groups)
+            if self.plain:
+                starts = zip((h for h, _ in self.base.root_weights), root_weights)
+            else:
+                starts = ((h, p*w) for g, w in zip(self.groups, root_weights) for h, p in g.chance)
+            for h, weight in starts:
+                forward(h, rational(weight))
+            for key, row in sums.items():
+                sign = 1 if player == 0 else -1
+                # No conditional utility exists at zero CF reach. Such an info
+                # can be crossed only by the OTHER player's expansion walk;
+                # that walk follows sigma without querying or recording Q.
+                if normals[key]:
+                    conditional[key] = {a: sign*v/normals[key] for a, v in row.items()}
+        self._cache = values, conditional
+        return self._cache
+
+    def select_history(self, player, rng=None):
+        if type(player) is not int or player not in (0, 1):
+            raise ValueError('Exploring player must be 0 or 1')
+        rng = self.rng if rng is None else rng
+        values, conditional = self._conditional()
+        if self.plain:
+            history = _sample(self.frontier, self._plain_weights, rng)
+        else:
+            weights = dict(zip((g.infoset for g in self.groups), self.root_weights()))
+            root_values = {g.infoset: -sum(p*values[h] for h, p in g.chance)+g.alternate_us for g in self.groups}
+            chosen = (self._root_stats.choose(root_values, weights, rng, True) if player == 1
+                      else _sample(tuple(weights), list(weights.values()), rng))
+            group = next(g for g in self.groups if g.infoset == chosen)
+            history = _sample(tuple(h for h, _ in group.chance), [p for _, p in group.chance], rng)
+        policy = self.current_policy()
+        while True:
+            n = self.nodes[history]
+            if n.role == 'terminal' or history in self.new:
+                return None
+            if n.role == 'leaf':
+                return history
+            if n.role == 'chance':
+                history = _sample(tuple(e.child for e in n.edges), [e.probability for e in n.edges], rng)
+                continue
+            actor = 0 if n.role == 'us' else 1
+            key = (actor, n.infosets[actor])
+            if actor == player:
+                if key not in conditional:
+                    raise ValueError('An expanding infoset needs defined positive-CF conditional values')
+                stats = self._stats.setdefault(key, _ExpansionStats(self.actions[key]))
+                action = stats.choose(conditional[key], policy[key], rng, True)
+            else:
+                # C.4's expanding-player exploration profile owns these stats;
+                # visits in the other player's walk do not manufacture Q data.
+                action = _sample(self.actions[key], [policy[key][a] for a in self.actions[key]], rng)
+            history = next(e.child for e in n.edges if e.action == action)
+
+    def expand_one(self, player, rng=None):
+        history = self.select_history(player, rng)
+        if history is not None:
+            self.expand_history(history)
+        return history
+
+    def expand_next(self, rng=None):
+        player = self._next_player
+        self._next_player = 1-player
+        return self.expand_one(player, rng)
+
+    def expand_history(self, history, *, initial=False):
+        if history not in self.active or self.nodes[history].role != 'leaf':
+            raise ValueError('Only an active nonterminal boundary can be promoted')
+        if initial:
+            if self.iteration != 0 or history not in self.frontier:
+                raise ValueError('Explicit initialization is only for a root before solving')
+        elif history in self.new:
+            raise ValueError('Solver must first visit a newly added boundary')
+        if len(self.nodes) >= self.max_nodes:
+            self.resource_status = 'tree-node-limit'
+            raise ResourceLimit('Growing model node limit reached; no belief truncation')
+        expansion = self.expander(history)
+        return self.publish_expansion(history, expansion, initial=initial)
+
+    def publish_expansion(self, history, expansion, *, initial=False):
+        """Publish a completely evaluated immutable expansion under caller lock.
+
+        Selection/evaluation may have happened earlier. Eligibility and topology
+        are checked again so stale or duplicate work cannot alter the tree.
+        """
+        if history not in self.active or self.nodes[history].role != 'leaf':
+            raise ValueError('Only an active nonterminal boundary can be promoted')
+        if initial:
+            if self.iteration != 0 or history not in self.frontier:
+                raise ValueError('Explicit initialization is only for a root before solving')
+        elif history in self.new:
+            raise ValueError('Solver must first visit a newly added boundary')
+        if not isinstance(expansion, Expansion):
+            raise ValueError('Provider must return a typed complete expansion')
+        children = tuple(sorted(expansion.children, key=lambda c: c.action))
+        if len(self.nodes)+len(children) > self.max_nodes:
+            self.resource_status = 'tree-node-limit'
+            raise ResourceLimit('Complete expansion exceeds growing model node limit')
+        parent, before = self.nodes[history], self.evidence[history]
+        actor = self.boundary_actors[history]
+        key = (actor, parent.infosets[actor])
+        labels = tuple(c.action for c in children)
+        if key in self.actions and self.actions[key] != labels:
+            raise ValueError('Canonical infoset has inconsistent action identities')
+        for child in children:
+            if child.node.history in self.nodes:
+                raise ValueError('A new child history cannot alias old topology')
+            self._validate_identity(child.node, child.evidence, child.boundary_actor, commit=False)
+            ancestor = history
+            while True:
+                if any(child.node.infosets[p] == self.nodes[ancestor].infosets[p] for p in (0, 1)):
+                    raise ValueError('Private stages must distinguish ancestor and descendant frontiers')
+                if ancestor not in self._parents:
+                    break
+                ancestor = self._parents[ancestor]
+            for p in (0, 1):
+                if not child.evidence[p].extends(before[p]):
+                    raise ValueError('Expansion cannot lose private evidence')
+                delta = child.evidence[p].events[len(before[p].events):]
+                acts = tuple(e.value for e in delta if e.kind == 'own_action')
+                if acts != ((child.action,) if p == actor else ()):
+                    raise ValueError('Expansion must record exactly the actor own action')
+        # Identity collisions among NEW children also need checking before any
+        # native mutation. A temporary dictionary is cheap relative to a bad game.
+        identities, reverse, turns = dict(self._identity), dict(self._reverse), dict(self._turn)
+        try:
+            for child in children:
+                self._validate_identity(child.node, child.evidence, child.boundary_actor, commit=True)
+        except Exception:
+            self._identity, self._reverse, self._turn = identities, reverse, turns
+            raise
+        native_children = []
+        for child in children:
+            n = child.node
+            p = child.boundary_actor if n.role == 'leaf' else 0
+            iset = self._infoset(p, n.infosets[p]) if n.role == 'leaf' else 0
+            native_children.append(self.engine.add_node(p == 0, n.role == 'terminal',
+                float(n.value_us) if n.role == 'terminal' else 0.0, float(n.value_us), iset))
+        is_new = key not in self.actions
+        infoset = self._infoset(*key)
+        self.engine.promote_node(self.node_ids[history], actor == 0, infoset,
+                                 list(range(len(labels))), native_children)
+        self.actions[key] = labels
+        if is_new:
+            sign = 1 if actor == 0 else -1
+            best = min(children, key=lambda c: (-sign*rational(c.node.value_us), c.action)).action
+            for i, action in enumerate(labels):
+                self.engine.seed_regret(infoset, i, float(action == best))
+        for child, native_id in zip(children, native_children):
+            n = child.node
+            self.nodes[n.history], self.evidence[n.history] = n, child.evidence
+            self.node_ids[n.history] = native_id
+            self._parents[n.history] = history
+            self.active.add(n.history)
+            self.new.add(n.history)
+            if n.role == 'leaf':
+                self.boundary_actors[n.history] = child.boundary_actor
+        self.nodes[history] = replace(parent, role='us' if actor == 0 else 'opponent',
+            edges=tuple(Edge(c.action, c.node.history) for c in children), value_us=None)
+        del self.boundary_actors[history]
+        self.policies[key] = self.current_policy()[key]
+        accept = getattr(self.expander, 'accept', None)
+        if callable(accept):
+            accept(expansion)
+        self.revision += 1
+        self._cache = None
+        return history
+
+    def snapshot(self):
+        policies = dict(self.policies)
+        policies.update(self.current_policy())
+        captured = freeze_blueprint(HistoryForest(tuple(self.nodes[h] for h in sorted(self.nodes))),
+            dict(self.base.root_weights), policies, self.evidence,
+            version='growing-%s-%s' % (self.iteration, self.revision), objective=self.base.objective)
+        return PartialBlueprint(captured, self.boundary_actors)

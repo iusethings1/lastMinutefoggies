@@ -19,10 +19,23 @@ from fow_chess.cfr import gt_cfr
 
 fow_rust = pytest.importorskip("fow_rust")
 
-FENS = [chess.STARTING_FEN,
-        "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3",
-        "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3",
-        "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"]
+# These roots are one genuine private White infoset, not unrelated FENs
+# with different own pieces/legal actions forced into the same native id0.
+def _compatible_fens():
+    from fow_chess.observation import observation_from_transition
+    roots, signatures = [], []
+    for hidden in ('b7b6', 'g7g6', 'h7h6', 'g8f6'):
+        board = chess.Board();board.push_uci('e2e3')
+        before = board.copy();board.push_uci(hidden)
+        obs = observation_from_transition(before, board, chess.WHITE)
+        signatures.append((int(obs.visibility_mask), obs.visible_pieces,
+                           frozenset(m.uci() for m in board.pseudo_legal_moves)))
+        roots.append(board.fen(en_passant='fen'))
+    assert all(signature == signatures[0] for signature in signatures)
+    return roots
+
+
+FENS = _compatible_fens()
 
 
 class FakeEval:

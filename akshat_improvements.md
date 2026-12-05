@@ -2,14 +2,18 @@
 
 **Owner:** Akshat (original plan role B).
 **Partner:** [Jesus's worklist](jesus_improvements.md).
-**Status:** Planning only. All implementation and acceptance tasks remain open;
-this document split does not start an experiment or authorize a plan milestone.
+**Status (December 4, 2026):** implementation from PR#1 is merged as main
+`9790a19` and integrated with Jesus's search path. Original measurements are
+preserved in [Akshat's report](docs/obscuro_akshat_results.md). The current
+combined command, test counts and remaining parity qualifications are in the
+[integrated runbook](docs/OBSCURO_RUNBOOK.md). The unchecked historical list below
+is the original scope, not evidence that no code landed.
 
 **Goal:** Extend [Misty](https://github.com/brianhliou/misty) into a faithful, reproducible implementation of Obscuro (Zhang and Sandholm), preserving the original engine as a comparison baseline. Achieve algorithmic parity first, then optimize toward the published computational and playing-strength results.
 
 **Scope:** All components in the paper, including Appendix C and the search pseudocode, not just the headline algorithms. No new RL training or novel search techniques until the reproduction is validated.
 
-**Primary sources:** [Obscuro paper, v2](https://arxiv.org/abs/2506.01242v2) (the supplied PDF); [Misty README](https://github.com/brianhliou/misty); [parity issue #11](https://github.com/brianhliou/misty/issues/11); [solver efficiency issue #6](https://github.com/brianhliou/misty/issues/6). The assignments, interfaces, milestones and acceptance tests below are proposed engineering decisions, not claims that these interfaces already exist in Misty.
+**Primary sources:** [Obscuro paper, v2 — local PDF](docs/papers/obscuro_paper.pdf) ([version and provenance](docs/papers/README.md)); [Misty README](https://github.com/brianhliou/misty); [parity issue #11](https://github.com/brianhliou/misty/issues/11); [solver efficiency issue #6](https://github.com/brianhliou/misty/issues/6). The assignments, interfaces, milestones and acceptance tests below are proposed engineering decisions, not claims that these interfaces already exist in Misty.
 
 ## Your half of the work
 
@@ -49,17 +53,17 @@ Keep both upstream v1.6 and the local `king-safe-prune-v1` baseline reproducible
 The names `misty-baseline` and `obscuro-repro` below are proposed profiles, not
 claims that those new profiles already exist. No existing frozen run is changed.
 
-**Do this together once before coupled feature work:**
+**Foundation evidence and later native-integration checks:**
 
 - [ ] Use the vendored Misty base commit `5ba2c31e52868ba79e34e3eb2e042e14847ab4a9` and record local changes; preserve its production profile as `misty-baseline` (proposed name). Create a separate `obscuro-repro` profile. Keep feature toggles for ablations.
 - [ ] Read the entire paper, especially Appendix B (definitions), Appendix C (implementation), Appendix D (benchmarks), and Figures 8–12 (pseudocode). Use the original cited algorithms where the paper delegates details.
 - [ ] Run the existing Python/Rust tests and build the release-mode Rust extension. Set `FOW_REQUIRE_RUST=1` so performance tests cannot silently use Python fallback. Record software versions, hardware, commit, seeds and configuration.
 - [ ] Audit each parity item against the pinned source before changing it. Record source file locations, paper references, existing behavior, missing pieces and known ambiguities in `docs/obscuro_parity.md`.
-- [ ] Agree on the contracts below. Merge a minimal interface/fixture PR to the integration branch before splitting into feature branches.
+- [ ] At native integration, compare the reference semantics with the actual backend APIs and add the smallest adapter/capabilities needed. No partner approval or shared-interface PR is required to start independent tasks.
 
 ## Shared interface and invariants
 
-Jesus and Akshat should agree on a narrow interface first. The following is conceptual pseudocode, not a prescribed implementation language or existing API.
+The paper determines algorithmic semantics. The following is optional integration pseudocode, not an existing API or a prerequisite for independent reference work. Reconcile it with the actual backend at native integration.
 
 ```text
 BeliefProvider.update(observation_history) -> ExactBelief
@@ -130,7 +134,11 @@ To work in parallel, Jesus uses a reference single-threaded/mock solver and a sm
 
 - [ ] Verify alternating exploring player, opponent equilibrium policy, PUCT-style exploration, leaf sampling and local regret-minimizer initialization.
 - [ ] Diagnose expansion starvation and ensure eligible unexpanded branches can be reached as required by the paper's exploration policy.
-- [ ] Integrate pinned Stockfish 14 evaluation semantics. Distinguish a static neural evaluator from a depth-1 UCI search; implement documented Fog of War/terminal adaptations and utility scaling. Record any unrecoverable evaluator modifications rather than claiming exact parity.
+- [ ] Audit pinned Stockfish 14 against Appendix C.5: one parent-position
+  depth-1 MultiPV call evaluates all new children, followed by the stated ZS21
+  utility normalization. Depth-1 UCI is explicitly part of the paper, not itself
+  a deviation. Verify missing chess-legal/FoW-legal move handling, terminal
+  semantics, normalization and initialization; record remaining discrepancies.
 - [ ] Use a persistent evaluator or direct integration if profiling supports it; retain original Stockfish configuration for ablations.
 
 **Acceptance:** Small-game expansion tests cover each exploration side, action support and terminal states. Verify evaluation sign, determinism and king-capture semantics with test positions. Show the search expands beyond the old fixed cap without starving CFR.
@@ -189,7 +197,7 @@ Milestones are dependency-driven, not calendar commitments. Jesus and Akshat can
 
 | Milestone | Jesus | Akshat | Gate |
 |---|---|---|---|
-| M0 — Foundation | Audit math; define toy games | Pin baseline; replay and profile | Agree interfaces, fixtures and baseline |
+| M0 — Foundation | Audit math; define toy games | Pin baseline; replay and profile | Audited starting point and independent fixtures; no partner-approval prerequisite |
 | M1 — Independent work | J1 KLUSS + J2 reuse semantics | K1 solver/belief audit + K2 pruning | Reference subgames and solver pass independent correctness tests |
 | M2 — First integration | Construct persistent subgames | Tree storage/remap + scoped solver | Multi-turn single-threaded search works; no silent state loss |
 | M3 — Strategic parity | J3 gifts/gadgets + J4 purification | K3 expansion + evaluator | Complete sequential reproduction passes oracle tests |
@@ -199,7 +207,7 @@ Milestones are dependency-driven, not calendar commitments. Jesus and Akshat can
 **Critical dependencies:**
 
 ```text
-Shared interfaces / baseline
+Paper semantics / audited baseline
     ├─ Jesus: KLUSS → persistent blueprint → gifts / gadgets → purification
     └─ Akshat: reference PCFR+ → pruning / expansion / evaluator → concurrency
                 │                         │
@@ -275,3 +283,19 @@ The work is substantially separable, but not fully independent. The first tree/s
 - Zhang and Sandholm, [General search techniques without common knowledge for imperfect-information games, and application to superhuman Fog of War chess](https://arxiv.org/abs/2506.01242v2), especially Sections 3–4, Appendices A–D and Figures 8–12.
 - [Misty repository](https://github.com/brianhliou/misty), [Issue #11: Obscuro parity](https://github.com/brianhliou/misty/issues/11), [Issue #6: Solver traversal and pruning](https://github.com/brianhliou/misty/issues/6), [technical write-up](https://brianhliou.com/posts/misty-fog-of-war-engine/).
 - Brown and Sandholm (2015), *Regret-Based Pruning in Extensive-Form Games*; Farina, Kroer and Sandholm (2021), *Faster game solving via predictive Blackwell approachability*; Schmid et al. (2023), *Student of games*; Zhang and Sandholm (2021), *Subgame solving without common knowledge*. Consult the paper's bibliography for the original Resolve, Maxmargin and reach-solving references.
+
+## Integration evidence from Jesus's continuation — December 4, 2026
+
+[Native corrections/integration](docs/obscuro_p7_integration.md) now include
+frozen per-infoset aggregation, chance/opponent reach, actual scope enforcement,
+explicit native chance/frozen-pass APIs, and first-expansion-only initialization.
+The reference adapter uses canonical private histories and fresh optimizer
+rebuilds; missing particular export names did not require an upfront interface PR.
+
+This does not mark this worklist complete. Legacy carryover's history-zero aliases
+remain a compatibility limitation; variable-action information sets are rejected
+on the corrected path. Production-scale GT-CFR/partial-infoset values, efficient
+reuse, exact status, instrumentation and concurrency gates still need their own
+verification. C.5's cited ZS21 normalization has now been verified as six pawns
+(`tanh(cp/600)`), distinct from historical scale500. Coordinate these concrete
+implementation boundaries during integration; no partner-approval gate is added.

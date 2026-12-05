@@ -228,9 +228,29 @@ def test_full_cfv_backprop_converges_same_argmax_as_off() -> None:
 
 def test_full_cfv_backprop_on_returns_valid_distribution() -> None:
     """full_cfv_backprop=ON must return a valid probability distribution."""
-    boards = _baseline_boards()
+    # Three hidden black pawn moves after the SAME known own move: unlike
+    # start/e4e5/d4d5 these roots really share White's private observation.
+    from fow_chess.observation import observation_from_transition
+    from fow_chess.rules import ChessRules
+    previous = _after(["e2e3"])
+    boards = [_after(["e2e3", move]) for move in ("b7b6", "g7g6", "h7h6")]
+    rules = ChessRules()
+    observations = [observation_from_transition(previous, board, chess.WHITE) for board in boards]
+    actions = [{rules.action_key(move) for move in rules.pseudo_legal_moves(board)} for board in boards]
+    assert all(obs == observations[0] for obs in observations)
+    assert all(keys == actions[0] for keys in actions)
     strat, _ = _solve(boards, seed=7, full_cfv_backprop=True)
     assert strat, "strategy_at_root is empty"
     probs = list(strat.values())
     assert all(p >= -1e-12 for p in probs), f"negative probability: {min(probs)}"
     assert abs(sum(probs) - 1.0) < 1e-6, f"probabilities sum to {sum(probs)}"
+
+
+def test_full_cfv_rejects_incompatible_root_observations_before_evaluation() -> None:
+    class ForbiddenEvaluator:
+        def __getattr__(self, name):
+            raise AssertionError("Invalid root game must fail before evaluator access")
+    with pytest.raises(ValueError, match="acting-player observation and action set"):
+        solve_multiroot_rust_tree(_baseline_boards(), stockfish_eval=ForbiddenEvaluator(),
+                                 perspective=chess.WHITE, iterations=1,
+                                 rng=random.Random(7), full_cfv_backprop=True)
