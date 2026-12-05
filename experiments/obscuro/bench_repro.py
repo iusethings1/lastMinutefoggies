@@ -54,7 +54,7 @@ def replay_side(task) -> list[dict]:
     import chess
     from analysis.obscuro_chess_eval import ChessEvaluator
     from analysis.obscuro_incremental_live import IncrementalChessSession
-    from analysis.obscuro_state_belief import ExactStateBelief
+    from analysis.obscuro_state_belief import ExactStateBelief, NativeStateBelief
     from referee import FowBoard, observation, outcome, position_key
     from starters.shared.moves import ObservationTracker, candidates
 
@@ -63,7 +63,8 @@ def replay_side(task) -> list[dict]:
     evaluator = ChessEvaluator(os.environ["FOW_STOCKFISH"], fallback=args.fallback)
     session = IncrementalChessSession(evaluator=evaluator, max_nodes=args.max_nodes, seed=args.seed,
                                       min_roots=args.min_roots, workers=args.workers)
-    belief = ExactStateBelief.initial(side, max_states=args.max_states)
+    belief = (NativeStateBelief if args.belief_backend == 'native' else ExactStateBelief).initial(
+        side, max_states=args.max_states)
     tracker = ObservationTracker(side)
     board, repetitions = FowBoard(), Counter()
     repetitions[position_key(board)] += 1
@@ -90,6 +91,7 @@ def replay_side(task) -> list[dict]:
             belief_seconds = time.monotonic() - started
             legal = [m.uci() for m in candidates(tracker.current, side, tracker.rights,
                                                  tracker.previous, apply_king_safety=False)[1]]
+            uci = board.uci(chess.Move.from_uci(uci))  # corpus castles king-takes-rook (e1h1)
             before = evaluator.identity()
             result = session.choose(belief, legal, iterations=10_000_000, budget_seconds=args.budget)
             after = evaluator.identity()
@@ -97,7 +99,7 @@ def replay_side(task) -> list[dict]:
             rows.append({
                 "game": path.name, "perspective": persp, "ply": index + 1, "phase": phase(index + 1),
                 "belief_seconds": round(belief_seconds, 4),
-                "possible_states": status.get("possible_states"),
+                "possible_states": status.get("possible_states"), "belief_size": belief.size,
                 "sampled_roots": status.get("sampled_roots"),
                 "iterations": result.iterations, "model_nodes": result.model_nodes,
                 "active_nodes": result.active_nodes,
@@ -171,6 +173,7 @@ def main() -> int:
     ap.add_argument("--min-roots", type=int, default=256)
     ap.add_argument("--max-states", type=int, default=int(os.environ.get("FOW_BELIEF_EXACT_LIMIT", 100000)))
     ap.add_argument("--max-nodes", type=int, default=2_000_000)
+    ap.add_argument("--belief-backend", choices=("native", "python"), default="native")
     ap.add_argument("--fallback", choices=("error", "material"), default="material")
     ap.add_argument("--games", nargs="*", type=Path, default=sorted(CORPUS.glob("*.jsonl")))
     ap.add_argument("--perspective", choices=("white", "black", "both"), default="both")

@@ -15,6 +15,8 @@ use dashmap::DashSet;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
+mod course_belief;
+
 // EXPERIMENT (2026-05-29): faster global allocator. The eq pass allocates a
 // per-node Vec (action_values + eq_current_strategy) per traverse per iter —
 // O(100M) small allocs/move at i=200. mimalloc is a measurement (is eq_pass
@@ -5165,6 +5167,8 @@ fn fow_rust(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(mt_res53_check, m)?)?;
     m.add_class::<EqEngine>()?;
     m.add_class::<PEnumState>()?;
+    m.add_class::<course_belief::CourseStateBelief>()?;
+    m.add_function(wrap_pyfunction!(course_belief::course_replay, m)?)?;
     #[cfg(feature = "mini")]
     m.add_class::<MiniPEnumState>()?;
     #[cfg(feature = "xiangqi")]

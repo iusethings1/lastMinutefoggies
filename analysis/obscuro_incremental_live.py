@@ -88,16 +88,19 @@ class IncrementalChessSession:
         # P is the exact set of possible COURSE STATES. Several historical paths
         # can reach one state; newly sampled perfect-information roots need one
         # representative. Retained histories are never deduplicated or capped.
-        pool = {}
-        if hasattr(belief, 'state_keys'):  # one representative per key already
-            pool = dict(zip(belief.state_keys, belief.histories))
+        if hasattr(belief, 'sample_roots'):  # one representative per key already
+            possible = belief.size
+            need = max(0, min(self.min_roots, possible)-len(current))
+            sampled = belief.sample_roots(rng, need, [records[h] for h in current])
         else:
+            pool = {}
             for record in sorted(belief.histories, key=lambda h: h.history):
                 pool.setdefault(state_key(record), record)
-        represented = {state_key(records[h]) for h in current}
-        candidates = [pool[key] for key in sorted(pool) if key not in represented]
-        need = max(0, min(self.min_roots, len(pool))-len(current))
-        sampled = rng.sample(candidates, min(need, len(candidates)))
+            represented = {state_key(records[h]) for h in current}
+            candidates = [pool[key] for key in sorted(pool) if key not in represented]
+            possible = len(pool)
+            need = max(0, min(self.min_roots, possible)-len(current))
+            sampled = rng.sample(candidates, min(need, len(candidates)))
         for original in sampled:
             record = _singleton(original) if old is not None or original.history != "start" else original
             _validate_history(record, belief.perspective)
@@ -124,7 +127,7 @@ class IncrementalChessSession:
         snapshot = freeze_blueprint(HistoryForest(tuple(nodes.values())), weights,
             policies, evidence, version='turn-%s' % self.turn,
             objective='course-fow/sequential-growing-continuation')
-        return PartialBlueprint(snapshot, boundary), tuple(groups), tuple(sorted(current)), records, len(sampled), len(pool)
+        return PartialBlueprint(snapshot, boundary), tuple(groups), tuple(sorted(current)), records, len(sampled), possible
 
     def choose(self, belief, legal_actions, *, iterations=100, budget_seconds=None):
         if type(iterations) is not int or iterations < 1:
@@ -264,6 +267,6 @@ class IncrementalChessSession:
             current_infoset_conditional_value=str(evaluation.infoset_map()[(0, info)].conditional_us))
         if isinstance(trace, dict):
             trace.update(self.last_search_status)
-        return LiveResult(move, mode, native.iteration, len(belief.histories),
+        return LiveResult(move, mode, native.iteration, getattr(belief, 'size', None) or len(belief.histories),
             native.nodecount, len(native.active), belief.exactness, trace,
             time.monotonic()-total_started, Fraction(time.monotonic_ns()-started, 10**9))
