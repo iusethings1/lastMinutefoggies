@@ -208,6 +208,24 @@ Native costs about 1 KB per state, so a 1M-state limit costs about 1.2 GB and un
 - **Next bottleneck: `prepare`.** Median 0.28–0.36 s, mostly 256 single Stockfish root evaluations (median evaluator time 0.15–0.20 s per decision). At a 0.5 s budget that leaves 2–4 solver iterations; at the paper's 5 s it is minor.
 - **Crash for Jesus (`UndefinedBlueprintValue`):** "Opponent root has zero counterfactual reach" (`analysis/obscuro_partial.py:318`) fires at White's second decision in 1–6 of 10 White replays per run. The count varies because the first search is timing-dependent. It happens when the recorded opponent move lands in a root the previous blueprint gave zero counterfactual reach, the zero-CF root case his runbook lists as unsupported. In live play it would crash the bot.
 
+**Evaluator: lean UCI client.**
+- `ChessEvaluator` now uses Misty's lean UCI client instead of python-chess's asyncio engine. The client gained `id` and `configure()`.
+- Values are identical over the same ordered single and MultiPV query sequence: new test in `vendor/misty/tests/test_leaf_eval_semantics.py`, passing on SF14 and SF19.
+- A single depth-1 evaluation drops from 1.18 ms to 0.36 ms, so the 256 root evaluations per decision fall from about 0.40 s to 0.17 s.
+
+**Search-loop profile** (game 0000 Black first decision, 3 s budget, 1 worker): 33 iterations, about 48 ms each without the profiler.
+
+| Share of the loop | What |
+|---|---|
+| ~45% expansion | `ChessExpander` builds ~21 children per expansion in Python chess (`_advance_history`: FEN parse, both observations, outcome). Stockfish MultiPV is only ~7 ms. |
+| ~30% selection and snapshots | Exact `fractions.Fraction` arithmetic in `_conditional`, `freeze_blueprint` and the gadget rebind: 311k Fraction operations in 33 iterations. |
+| ~25% solver | The native frozen pass is ~7 ms; the rest is rebinding Python snapshots. |
+
+- **Remaining cost is outside the belief and evaluator.** Pure Python chess and exact rationals in the growing search cost two to three orders of magnitude of throughput relative to the paper (about 1M nodes in 5 s).
+- **Options:**
+  - *Native child construction:* the Rust referee core above can build children and observations natively, about 2× per iteration.
+  - *Floats and a native growing search:* moving the loop to floating point in a native implementation is a design decision with Jesus, since it replaces his exact-rational reference arithmetic on the live path.
+
 ## Jesus (J1–J4)
 
 To be filled by Jesus: KLUSS, persistent blueprint, gifts and gadgets, purification.

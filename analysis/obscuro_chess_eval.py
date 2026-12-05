@@ -27,8 +27,10 @@ class ChessEvaluator:
         self._peer_lock, self._peers = threading.Lock(), []
         self.path = Path(path).resolve()
         self.fallback = fallback
+        # Lean UCI client: same command stream and values as python-chess
+        # (vendor/misty/tests/test_leaf_eval_semantics.py), ~3x faster per call.
         self._eval = StockfishLeafEval(path=str(self.path), tanh_scale_cp=600.0,
-                                      threads=1, use_lean=False)
+                                      threads=1, use_lean=True)
         self.name = self._eval._engine.id.get('name', '')
         if not (self.name == 'Stockfish 14' or self.name.startswith('Stockfish 14 ')):
             self.close()
