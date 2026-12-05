@@ -72,7 +72,82 @@ class ExactStateBelief:
         return ('exact-compatible-course-states-from-known-start' if self.provenance == 'enumerated-from-known-start'
                 else 'explicit-state-support-completeness-not-established')
 
+    @property
+    def state_keys(self):
+        """course_state_key of each history, aligned with ``histories``."""
+        keys = self.__dict__.get('_keys')
+        if keys is None:
+            keys = tuple(course_state_key(h) for h in self.histories)
+            object.__setattr__(self, '_keys', keys)
+        return keys
+
     def advance(self, view, *, own_action=None, ongoing=True):
+        """Same result as ``advance_reference``, without redundant work.
+
+        Each parent board is parsed once and children are pushed on copies; our
+        observation filters a child before its history is built; the history
+        is built once with its projected repetition positions; and the result
+        skips __post_init__ re-validation, whose invariants hold by
+        construction (unique keys, canonical observations, shared private[0]).
+        Post-terminal modelling (ongoing=False) uses the reference path.
+        """
+        if ongoing is not True:
+            return self.advance_reference(view, own_action=own_action, ongoing=ongoing)
+        view = _view(view)
+        boards = [h.board() for h in self.histories]
+        turns = {b.turn for b in boards}
+        if len(turns) != 1:
+            raise ValueError('Feasible states must have one public turn')
+        own = next(iter(turns)) == self.perspective
+        if own != (own_action is not None):
+            raise ValueError('Own action is required exactly on our move transition')
+        if own and (not isinstance(own_action, str) or chess.Move.from_uci(own_action).uci() != own_action):
+            raise ValueError('Canonical UCI own action required')
+        persp = self.perspective
+        actor = 0 if own else 1
+        compatible = {}
+        for record, board in zip(self.histories, boards):
+            if outcome(board, Counter(record.positions)) is not None:
+                continue
+            actions = sorted(m.uci() for m in fow_moves(board))
+            if own:
+                if own_action not in actions:
+                    raise ValueError('Own executable action must be legal in every feasible state')
+                actions = (own_action,)
+            for action in actions:
+                child_board = board.copy(stack=False)
+                child_board.push(chess.Move.from_uci(action))
+                ours = observation(child_board, persp)
+                if ours != view:
+                    continue
+                last = position_key(child_board)
+                positions = record.positions + (last,)
+                if outcome(child_board, Counter(positions)) is not None:
+                    continue
+                private = list(record.private)
+                private[actor] = private[actor].act(action)
+                private[0] = private[0].observe(ours)
+                private[1] = private[1].observe(observation(child_board, not persp))
+                tail = positions[-(child_board.halfmove_clock+1):]
+                relevant = tuple(q for q in tail if q[2] == last[2])
+                child = ChessHistory(record.history + '/' + action, child_board.fen(en_passant='fen'),
+                                     tuple(private), relevant)
+                key = (child.fen, tuple(sorted((repr(q), n) for q, n in Counter(relevant).items())))
+                previous = compatible.get(key)
+                if previous is None or child.history < previous.history:
+                    compatible[key] = child
+                if len(compatible) > self.max_states:
+                    raise ResourceLimit('Exact feasible-state limit exceeded; no support truncation performed')
+        if not compatible:
+            raise InconsistentObservation('No feasible state after private observation')
+        keys = tuple(sorted(compatible))
+        result = object.__new__(ExactStateBelief)
+        for name, value in (('perspective', persp), ('histories', tuple(compatible[k] for k in keys)),
+                            ('max_states', self.max_states), ('provenance', self.provenance), ('_keys', keys)):
+            object.__setattr__(result, name, value)
+        return result
+
+    def advance_reference(self, view, *, own_action=None, ongoing=True):
         view = _view(view)
         if type(ongoing) is not bool:
             raise ValueError('Explicit boolean public continuation status required')
