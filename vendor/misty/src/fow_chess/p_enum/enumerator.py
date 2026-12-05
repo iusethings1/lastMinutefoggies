@@ -5,11 +5,12 @@ from __future__ import annotations
 import logging
 import os
 import random
-from typing import Callable, Iterator, Sequence
+from typing import Callable, Iterable, Iterator, Sequence
 
 import chess
 
 from ..observation import Observation, consistent_with
+from ..visibility import piece_map_for_squares, visible_squares
 from .fen import belief_fen
 
 _logger = logging.getLogger(__name__)
@@ -40,6 +41,13 @@ try:
     )
 except ImportError:
     _HAS_RUST = False
+
+
+class BeliefResourceExhausted(RuntimeError):
+    """Exact mode would exceed ``FOW_BELIEF_EXACT_LIMIT`` positions.
+
+    Raised instead of silently truncating P (Obscuro keeps the full set).
+    """
 
 
 class PEnumerator:
@@ -142,6 +150,51 @@ class PEnumerator:
         self.last_raw_count: int = 0
         self.last_pre_cap_count: int = 1
         self.last_was_downsampled: bool = False
+        # Exact mode (max_size=None) never truncates P; past this many
+        # positions it raises BeliefResourceExhausted instead. None = no limit.
+        limit = os.environ.get("FOW_BELIEF_EXACT_LIMIT")
+        self.exact_limit: int | None = int(limit) if limit else None
+
+    @property
+    def status(self) -> str:
+        """``"exact"``: P is every position consistent with the observations.
+        ``"downsampled"``: the cap has dropped positions at some ply, so P may
+        no longer contain the truth (and never becomes exact again)."""
+        return "downsampled" if self.downsample_count else "exact"
+
+    def _check_exact_limit(self) -> None:
+        if self.max_size is None and self.exact_limit is not None and self.size > self.exact_limit:
+            raise BeliefResourceExhausted(
+                f"exact belief has {self.size} positions, above "
+                f"FOW_BELIEF_EXACT_LIMIT={self.exact_limit}"
+            )
+
+    def sample_without_replacement(
+        self, count: int, seed: int, excluded: Iterable[str | chess.Board] = ()
+    ) -> list[str]:
+        """``min(count, |P \\ excluded|)`` distinct FENs, uniform over P minus
+        ``excluded`` and reproducible from ``seed``. Excluded positions not in
+        P are ignored (Obscuro's root supplementation, App. C.1).
+
+        Draws ``count + |excluded ∩ P|`` distinct indices with ``rng.sample``
+        and drops the excluded ones; the survivors, in draw order, are a
+        uniform random subset of the rest.
+        """
+        rng = random.Random(seed)
+        if self._use_rust_state:
+            idx = (self._pstate.index_of(
+                belief_fen(e) if isinstance(e, chess.Board) else e) for e in excluded)
+            skip = {i for i in idx if i is not None}
+            decode = self._pstate.get_by_index
+        else:
+            pool = sorted(self._positions)  # set order is not reproducible
+            index = {fen: i for i, fen in enumerate(pool)}
+            skip = {index[f] for f in (
+                belief_fen(e) if isinstance(e, chess.Board) else e for e in excluded) if f in index}
+            decode = lambda ids: [pool[i] for i in ids]
+        size = self.size
+        draws = rng.sample(range(size), min(size, count + len(skip)))
+        return decode([i for i in draws if i not in skip][:count])
 
     @property
     def positions(self) -> frozenset[str]:
@@ -286,6 +339,7 @@ class PEnumerator:
                 )
             self._rust_downsample()
             self.last_was_downsampled = self._pstate.last_was_downsampled
+            self._check_exact_limit()
             return
 
         if _HAS_RUST:
@@ -323,6 +377,14 @@ class PEnumerator:
                 new_positions.add(belief_fen(board))
             self.last_raw_count = len(new_positions)
 
+        if observation is not None:
+            # Same two-step filter as the resident-Rust path (own_move_core):
+            # keep positions whose visible squares and pieces match.
+            new_positions = {
+                fen for fen in new_positions
+                if _visible_consistent(chess.Board(fen), observation, self.perspective)
+            }
+
         self.last_pre_cap_count = len(new_positions)
         if not new_positions:
             raise RuntimeError(
@@ -332,6 +394,7 @@ class PEnumerator:
         prev_dc = self.downsample_count
         self._positions = self._maybe_downsample(new_positions)
         self.last_was_downsampled = self.downsample_count > prev_dc
+        self._check_exact_limit()
 
     def update_opp_move(self, observation: Observation) -> None:
         """Apply an opponent move: for each p in P, enumerate opp's
@@ -387,6 +450,7 @@ class PEnumerator:
             else:
                 self._rust_downsample()
                 self.last_was_downsampled = self._pstate.last_was_downsampled
+            self._check_exact_limit()
             return
 
         if _HAS_RUST:
@@ -440,6 +504,7 @@ class PEnumerator:
         prev_dc = self.downsample_count
         self._positions = self._maybe_downsample(new_positions)
         self.last_was_downsampled = self.downsample_count > prev_dc
+        self._check_exact_limit()
 
     def _rust_downsample(self) -> None:
         """Cap |P| to max_size IN RUST, deterministically, by transplanting this
@@ -498,8 +563,16 @@ class PEnumerator:
         if isinstance(position, chess.Board):
             position = belief_fen(position)
         if self._use_rust_state:
+            if hasattr(self._pstate, "index_of"):
+                return self._pstate.index_of(position) is not None
             return position in self._pstate.all_positions()
         return position in self._positions
+
+
+def _visible_consistent(board: chess.Board, observation: Observation, perspective: chess.Color) -> bool:
+    visible = visible_squares(board, perspective)
+    return (visible == observation.visibility_mask
+            and piece_map_for_squares(board, visible) == observation.visible_pieces)
 
 
 def _canonicalize_castling(move: chess.Move, sample_board: chess.Board) -> chess.Move:

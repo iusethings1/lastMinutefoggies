@@ -471,6 +471,10 @@ class _FaithfulUCIClient:
         # it trades throughput for eval quality — used by the leaf-sensitivity probe
         # to ask whether a deeper leaf changes the engine's move (lab/leaf_sensitivity.py).
         self._leaf_depth = int(os.environ.get("FOW_SF_LEAF_DEPTH", "1"))
+        # FOW_SF_LEAF_MOVETIME (ms, default 500): the per-search time cap. 0 drops
+        # it, so a deeper leaf (e.g. the paper's depth 11) stays deterministic
+        # instead of being cut off by wall-clock time.
+        self._leaf_movetime = int(os.environ.get("FOW_SF_LEAF_MOVETIME", "500"))
         self._send("uci"); self._wait("uciok")
         # python-chess SimpleEngine.configure sends these (Hash != SF default 16 →
         # sent; Threads == default 1 → python-chess dedupes, but a redundant
@@ -511,7 +515,8 @@ class _FaithfulUCIClient:
         ``bestmove``. Return ``{multipv_index: (move_uci, score_kind, score_val)}``,
         keeping the LAST scored line per index (python-chess merges info per index;
         the final depth-1 line wins)."""
-        self._send(f"go depth {self._leaf_depth} movetime 500")
+        limit = f" movetime {self._leaf_movetime}" if self._leaf_movetime > 0 else ""
+        self._send(f"go depth {self._leaf_depth}{limit}")
         per_mpv: dict[int, tuple[str | None, str, int]] = {}
         saw_bestmove = False
         for line in self.p.stdout:
