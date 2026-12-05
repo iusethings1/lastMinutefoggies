@@ -158,6 +158,15 @@ The extra iterations do not come from a faster pass: per-pass cost is higher tha
   | New | 0.74 | 1.20 | 3.13 |
   | Old | 0.76 | 1.24 | 3.21 |
 
+### Rerun: 200 games, same matchup (M5)
+
+- **Run:** `out/obscuro/match/g-cfpruned-vs-oldmisty-p100-s2000`, 100 colour pairs, seeds 2000–2099. These don't overlap the first run; all settings are as above.
+- **Result:** new scored **0.5525** (98 W, 25 D, 77 L), 95% interval **0.487–0.618**.
+- **By colour:** 0.60 as White, 0.505 as Black.
+- **Forfeits from an empty capped belief:** 5, all but one by old Misty (new 1, old 4).
+- **Move time:** median 0.90 s vs 0.89 s, p95 5.14 s vs 5.09 s. Both are slower than in the first run, which suggests more load on the machine during this run; the two engines are equal.
+- **Both runs combined (300 games, 150 pairs):** new scored **0.552**, 95% interval **0.498–0.605**. That is borderline significant, the lower bound just under 0.5. Of the ~16 points above an even score, forfeits account for a net 2 (old Misty forfeited 5 times, the new engine 3).
+
 ## Jesus (J1–J4)
 
 To be filled by Jesus: KLUSS, persistent blueprint, gifts and gadgets, purification.
