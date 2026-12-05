@@ -89,8 +89,11 @@ class IncrementalChessSession:
         # can reach one state; newly sampled perfect-information roots need one
         # representative. Retained histories are never deduplicated or capped.
         pool = {}
-        for record in sorted(belief.histories, key=lambda h: h.history):
-            pool.setdefault(state_key(record), record)
+        if hasattr(belief, 'state_keys'):  # one representative per key already
+            pool = dict(zip(belief.state_keys, belief.histories))
+        else:
+            for record in sorted(belief.histories, key=lambda h: h.history):
+                pool.setdefault(state_key(record), record)
         represented = {state_key(records[h]) for h in current}
         candidates = [pool[key] for key in sorted(pool) if key not in represented]
         need = max(0, min(self.min_roots, len(pool))-len(current))
@@ -136,6 +139,8 @@ class IncrementalChessSession:
         seed = self.seed+self.turn
         rng = random.Random(seed)
         partial, groups, current, records, sampled, possible = self._prepare(belief, rng)
+        phase_started = time.monotonic()
+        phases = dict(prepare=phase_started-total_started)
         provider = ChessExpander(records, self.evaluator, belief.perspective)
         shared = None if not groups else SharedContinuation(partial.snapshot, groups)
         native = NativeGrowingSearch(partial if shared is None else shared,
@@ -159,6 +164,8 @@ class IncrementalChessSession:
                 max_iterations=max(iterations*100, 1000))
         receipt = None
         joined = False
+        phases['setup'] = time.monotonic()-phase_started
+        phase_started = time.monotonic()
 
         def solve_once():
             nonlocal controller, revision, receipt
@@ -202,6 +209,8 @@ class IncrementalChessSession:
                 solve_once()
         if pool is not None:
             resource_limited = bool(worker_status['node_limit'])
+        phases['search'] = time.monotonic()-phase_started
+        phase_started = time.monotonic()
         final = native.snapshot()
         if shared is None:
             current_policy = receipt.policy[(0, info)]
@@ -245,7 +254,9 @@ class IncrementalChessSession:
         # Publish only after all semantic/legality checks succeed.
         self.saved, self.records, self.previous_value = final, dict(native.records), value
         self.turn += 1
+        phases['commit'] = time.monotonic()-phase_started
         self.last_search_status = dict(sampled_roots=sampled, possible_states=possible,
+            phase_seconds=phases,
             search_resource_limited=resource_limited, workers=self.workers,
             worker_status=worker_status,
             previous_value_definition='raw previous continuation expectation conditional on entry',

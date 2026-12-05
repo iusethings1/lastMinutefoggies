@@ -8,6 +8,7 @@ from dataclasses import asdict
 from fractions import Fraction
 import json
 from pathlib import Path
+import resource
 import sys
 import time
 
@@ -74,6 +75,7 @@ def main(argv=None):
                 started = time.monotonic()
                 if not pending:
                     raise ValueError('Clock prompt without private observation')
+                belief_started = time.monotonic()
                 for view in pending:
                     tracker.observe(view)
                     if initial:
@@ -85,6 +87,7 @@ def main(argv=None):
                         belief = belief.advance(view, own_action=last_move if own else None)
                         ply += 1
                 pending.clear()
+                belief_seconds = time.monotonic()-belief_started
                 legal = candidates(tracker.current, side, tracker.rights,
                                    tracker.previous, apply_king_safety=False)[1]
                 available = max(.001, remaining-(time.monotonic()-started)-.1)
@@ -93,7 +96,8 @@ def main(argv=None):
                     iterations=args.iterations, budget_seconds=budget)
                 print(json.dumps(dict(kind='commit', ply=ply, clock=remaining,
                     result=asdict(result), search_status=getattr(session, 'last_search_status', {}),
-                    evaluator=evaluator.identity()), default=str), file=log, flush=True)
+                    evaluator=evaluator.identity(), belief_seconds=belief_seconds,
+                    peak_rss_mb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024), default=str), file=log, flush=True)
                 chosen = chess.Move.from_uci(result.move)
                 if chosen not in legal:
                     raise ValueError('Commit outside executable legal set')
